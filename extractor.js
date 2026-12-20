@@ -7,12 +7,13 @@
 (() => {
   'use strict';
 
-  const VERSION = '0.2.0';
-  const MAX_MEDIA_DIMENSION = 1400;
+  const VERSION = '0.3.0';
+  const MAX_MEDIA_DIMENSION = 1280;
   const SVG_MAX_SCALE = 2;
-  const MIN_ICON_DIMENSION = 16;
+  const MIN_IMG_DIMENSION = 20;
+  const MIN_VECTOR_DIMENSION = 24;
   const MAX_SVG_STYLE_NODES = 2000;
-  const IMG_LOAD_TIMEOUT_MS = 1500;
+  const IMG_LOAD_TIMEOUT_MS = 4000;
 
   /**
    * Configurable priority list of selectors for locating the active task container
@@ -137,6 +138,10 @@
     'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"])',
     'textarea',
     'select',
+    '.ykl-select',
+    '.gxs-select',
+    '.custom-select',
+    '[role="combobox"]',
     '[contenteditable="true"]',
     '[contenteditable=""]',
     '[contenteditable="plaintext-only"]',
@@ -147,6 +152,41 @@
     '[draggable="true"]',
     '.ui-sortable',
     '.ui-droppable',
+  ].join(', ');
+
+  const CUSTOM_DROPDOWN_WRAPPER_SELECTOR =
+    '.ykl-select, .gxs-select, .custom-select, [data-custom-select]';
+
+  const CUSTOM_DROPDOWN_TRIGGER_SELECTOR = [
+    '.ykl-select__field',
+    '.ykl-select__current',
+    '.ykl-select__trigger',
+    '.ykl-select__button',
+    '.gxs-select__field',
+    '.custom-select__trigger',
+    '.select-trigger',
+    '[role="combobox"]',
+    '[aria-haspopup="listbox"]',
+  ].join(', ');
+
+  const CUSTOM_DROPDOWN_LIST_SELECTOR = [
+    '.ykl-select__list',
+    '.ykl-select__options',
+    '.ykl-select__dropdown',
+    '.gxs-select__list',
+    '.custom-select__list',
+    '[role="listbox"]',
+    '.dropdown-menu',
+  ].join(', ');
+
+  const CUSTOM_DROPDOWN_OPTION_SELECTOR = [
+    '.ykl-select__option',
+    '.ykl-select__item',
+    '.gxs-select__option',
+    '.custom-select__option',
+    '[role="option"]',
+    'li[data-value]',
+    '.dropdown-item',
   ].join(', ');
 
   // ---------------------------------------------------------------------------
@@ -296,13 +336,33 @@
     if (!root || typeof root.querySelectorAll !== 'function') {
       return;
     }
-    const attrs = ['data-qa-field-id', 'data-qa-drag-id', 'data-qa-drop-id', 'data-qa-media-id'];
+    const attrs = [
+      'data-qa-field-id',
+      'data-qa-select-wrapper',
+      'data-qa-drag-id',
+      'data-qa-drop-id',
+      'data-qa-media-id',
+    ];
     for (const attr of attrs) {
       const nodes = root.querySelectorAll(`[${attr}]`);
       for (const node of nodes) {
         node.removeAttribute(attr);
       }
     }
+  }
+
+  function getNormalizedTextNodeValue(textNode) {
+    if (!textNode || textNode.nodeType !== Node.TEXT_NODE) return '';
+    const norm = window.__YK_QA__ && window.__YK_QA__.normalizer;
+    if (norm && typeof norm.getNormalizedTextForNode === 'function') {
+      try {
+        const decoded = norm.getNormalizedTextForNode(textNode);
+        if (typeof decoded === 'string') return decoded;
+      } catch {
+        // Fall back to raw nodeValue
+      }
+    }
+    return textNode.nodeValue || '';
   }
 
   // ---------------------------------------------------------------------------
@@ -788,6 +848,43 @@
     return children.every((ch) => nonRenderOnly.has((ch.localName || ch.tagName).toLowerCase()));
   }
 
+  function isOffscreenHelperCanvas(canvasEl, container) {
+    if (!canvasEl || canvasEl.tagName !== 'CANVAS') return false;
+    const cs = safeGetComputedStyle(canvasEl);
+    if (cs) {
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') {
+        return true;
+      }
+      const opacity = parseFloat(cs.opacity);
+      if (Number.isFinite(opacity) && opacity <= 0) {
+        return true;
+      }
+    }
+    if (typeof canvasEl.getBoundingClientRect === 'function') {
+      const rect = canvasEl.getBoundingClientRect();
+      const containerRect =
+        container && typeof container.getBoundingClientRect === 'function'
+          ? container.getBoundingClientRect()
+          : null;
+      const hasLayout = Boolean(
+        containerRect && (containerRect.width > 0 || containerRect.height > 0)
+      );
+      if (hasLayout && rect) {
+        if (rect.width < MIN_VECTOR_DIMENSION || rect.height < MIN_VECTOR_DIMENSION) {
+          return true;
+        }
+        if (
+          cs &&
+          (cs.position === 'fixed' || cs.position === 'absolute') &&
+          (rect.right <= -500 || rect.bottom <= -500)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /**
    * Discover all qualifying media elements inside `container` in exact DOM order.
    * Returns `{ elements: Element[], idByElement: Map<Element, string> }`.
@@ -828,6 +925,10 @@
         }
       }
 
+      if (tag === 'canvas' && isOffscreenHelperCanvas(el, container)) {
+        continue;
+      }
+
       if (tag === 'img') {
         const src = (el.currentSrc || el.getAttribute('src') || '').trim();
         if (!src) {
@@ -838,9 +939,16 @@
       const inMath = isInsideMathFormula(el, container) || (tag === 'img' && isFormulaImage(el));
       const { width, height } = getElementDimensions(el);
 
-      // Skip tiny decorative icons < 16x16px unless inside a math formula
-      if (!inMath && width > 0 && height > 0 && width < MIN_ICON_DIMENSION && height < MIN_ICON_DIMENSION) {
-        continue;
+      if (tag === 'img') {
+        // Skip tiny decorative icons < 20x20px (unless inside a math formula)
+        if (!inMath && width > 0 && height > 0 && width < MIN_IMG_DIMENSION && height < MIN_IMG_DIMENSION) {
+          continue;
+        }
+      } else if (tag === 'svg' || tag === 'canvas') {
+        // Require rendered width >= 24px and height >= 24px for inline SVGs and visible canvases
+        if (width < MIN_VECTOR_DIMENSION || height < MIN_VECTOR_DIMENSION) {
+          continue;
+        }
       }
 
       const mediaId = `image_${idx++}`;
@@ -1087,11 +1195,14 @@
     }
   }
 
-  async function extractInlineSvgItem(svgEl, mediaId) {
+  function serializeClonedInlineSvg(svgEl) {
     const { width: rawW, height: rawH } = getElementDimensions(svgEl);
     const bbox = !svgEl.getAttribute('viewBox') ? safeGetSvgBBox(svgEl) : null;
-    const srcW = rawW > 0 ? rawW : bbox ? bbox.width : 300;
-    const srcH = rawH > 0 ? rawH : bbox ? bbox.height : 150;
+    const cs = safeGetComputedStyle(svgEl);
+    const csW = cs ? parseNumericLengthAttr(cs.width) : 0;
+    const csH = cs ? parseNumericLengthAttr(cs.height) : 0;
+    const srcW = rawW > 0 ? rawW : csW > 0 ? csW : bbox ? bbox.width : 300;
+    const srcH = rawH > 0 ? rawH : csH > 0 ? csH : bbox ? bbox.height : 150;
 
     const cloned = svgEl.cloneNode(true);
     // Strip embedded <script> tags for clean, safe serialization
@@ -1127,120 +1238,166 @@
 
     const serializer = new XMLSerializer();
     const svgXml = serializer.serializeToString(cloned);
-    const alt =
-      (svgEl.getAttribute('aria-label') ||
-        (svgEl.querySelector('title') && svgEl.querySelector('title').textContent) ||
-        '').trim();
-
-    try {
-      const png = await rasterizeSvgStringToPng(svgXml, srcW, srcH);
-      return {
-        id: mediaId,
-        marker: `[IMAGE: ${mediaId}]`,
-        type: 'base64',
-        sourceTag: 'svg',
-        mimeType: png.mimeType,
-        data: png.data,
-        dataUrl: png.dataUrl,
-        width: png.width,
-        height: png.height,
-        alt,
-      };
-    } catch (err) {
-      return {
-        id: mediaId,
-        marker: `[IMAGE: ${mediaId}]`,
-        type: 'svg_error',
-        sourceTag: 'svg',
-        svgText: svgXml,
-        width: Math.round(srcW),
-        height: Math.round(srcH),
-        alt,
-        error: err && err.message ? err.message : 'SVG rasterization failed',
-      };
-    }
+    return { svgXml, srcW, srcH };
   }
 
-  function extractCanvasItem(canvasEl, mediaId) {
-    const { width: rawW, height: rawH } = getElementDimensions(canvasEl);
-    const srcW = canvasEl.width || rawW || 300;
-    const srcH = canvasEl.height || rawH || 150;
-    const { width, height } = computeClampedSize(srcW, srcH, 1);
-    const alt = (canvasEl.getAttribute('aria-label') || canvasEl.getAttribute('title') || '').trim();
+  /**
+   * Ensure a lazy-loaded or in-flight `<img>` finishes loading and decoding before capture,
+   * bounded by a 4000ms per-image timeout.
+   */
+  async function waitForImgReady(imgEl) {
+    if (!imgEl || imgEl.tagName !== 'IMG') return;
 
     try {
-      const { canvas, ctx } = createWhiteBackedCanvas(width, height);
-      ctx.drawImage(canvasEl, 0, 0, width, height);
-      const dataUrl = canvas.toDataURL('image/png');
-      const parsed = parseDataUrl(dataUrl);
-      return {
-        id: mediaId,
-        marker: `[IMAGE: ${mediaId}]`,
-        type: 'base64',
-        sourceTag: 'canvas',
-        mimeType: 'image/png',
-        data: parsed ? parsed.payload : '',
-        dataUrl,
-        width,
-        height,
-        alt,
-      };
-    } catch (err) {
-      return {
-        id: mediaId,
-        marker: `[IMAGE: ${mediaId}]`,
-        type: 'canvas_error',
-        sourceTag: 'canvas',
-        width,
-        height,
-        alt,
-        error: err && err.message ? err.message : 'Canvas export failed (possibly tainted)',
-      };
-    }
-  }
-
-  function waitForImgReady(imgEl) {
-    if (imgEl.complete) {
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (!done) {
-          done = true;
-          resolve();
-        }
-      };
-      const timer = setTimeout(finish, IMG_LOAD_TIMEOUT_MS);
-      imgEl.addEventListener(
-        'load',
-        () => {
-          clearTimeout(timer);
-          finish();
-        },
-        { once: true }
-      );
-      imgEl.addEventListener(
-        'error',
-        () => {
-          clearTimeout(timer);
-          finish();
-        },
-        { once: true }
-      );
-    });
-  }
-
-  function isSameOriginUrl(urlStr) {
-    try {
-      const parsed = new URL(urlStr, window.location.href);
-      return parsed.origin === window.location.origin;
+      if (imgEl.loading !== 'eager') {
+        imgEl.loading = 'eager';
+      }
     } catch {
-      return false;
+      // Ignore read-only property errors
     }
+
+    const needsLoad = !imgEl.complete || imgEl.naturalWidth === 0;
+    if (needsLoad && typeof imgEl.scrollIntoView === 'function') {
+      try {
+        const rect = typeof imgEl.getBoundingClientRect === 'function' ? imgEl.getBoundingClientRect() : null;
+        const viewportH = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 900;
+        const inView = Boolean(rect && rect.bottom >= 0 && rect.top <= viewportH);
+        if (!inView) {
+          imgEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+      } catch {
+        // Ignore scroll errors
+      }
+    }
+
+    const deadline = Date.now() + IMG_LOAD_TIMEOUT_MS;
+
+    if (!imgEl.complete) {
+      await new Promise((resolve) => {
+        let done = false;
+        let timer = null;
+        const finish = () => {
+          if (!done) {
+            done = true;
+            if (timer !== null) clearTimeout(timer);
+            imgEl.removeEventListener('load', finish);
+            imgEl.removeEventListener('error', finish);
+            resolve();
+          }
+        };
+        const remaining = Math.max(50, deadline - Date.now());
+        timer = setTimeout(finish, remaining);
+        imgEl.addEventListener('load', finish, { once: true });
+        imgEl.addEventListener('error', finish, { once: true });
+      });
+    }
+
+    if (typeof imgEl.decode === 'function' && imgEl.naturalWidth > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining > 20) {
+        await Promise.race([
+          imgEl.decode().catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, remaining)),
+        ]);
+      }
+    }
+  }
+
+  /**
+   * Capture a rendered DOM `<img>`, inline `<svg>`, or `<canvas>` to a white-backed PNG base64 string.
+   * Scales down proportionally if the longest side exceeds 1280px.
+   * Returns `null` if the element cannot be captured (e.g. cross-origin SecurityError on `<img>`).
+   *
+   * @param {Element} el
+   * @returns {Promise<string | null>}
+   */
+  async function captureElementToPngBase64(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) {
+      return null;
+    }
+
+    const tag = el.tagName.toLowerCase();
+
+    if (tag === 'img') {
+      await waitForImgReady(el);
+      const { width: rawW, height: rawH } = getElementDimensions(el);
+      const rawSrc = (el.currentSrc || el.src || el.getAttribute('src') || '').trim();
+      const isSvgImg =
+        /^data:image\/svg\+xml/i.test(rawSrc) || /\.svg(?:[?#]|$)/i.test(rawSrc);
+      const drawW = el.naturalWidth > 0 ? el.naturalWidth : isSvgImg ? rawW : 0;
+      const drawH = el.naturalHeight > 0 ? el.naturalHeight : isSvgImg ? rawH : 0;
+
+      if (drawW > 0 && drawH > 0) {
+        try {
+          const { width, height } = computeClampedSize(drawW, drawH, 1);
+          const { canvas, ctx } = createWhiteBackedCanvas(width, height);
+          ctx.drawImage(el, 0, 0, width, height);
+          const dataUrl = canvas.toDataURL('image/png');
+          const parsed = parseDataUrl(dataUrl);
+          if (parsed && parsed.payload) {
+            return parsed.payload;
+          }
+        } catch {
+          // Cross-origin SecurityError or canvas export failure -> let background.js handle fallback fetch
+          return null;
+        }
+      }
+
+      // Fallback for inline data:image/svg+xml img when naturalWidth is 0
+      if (/^data:image\/svg\+xml/i.test(rawSrc)) {
+        const parsed = parseDataUrl(rawSrc);
+        if (parsed && parsed.payload) {
+          try {
+            const svgXml = parsed.isBase64
+              ? base64ToUtf8(parsed.payload)
+              : decodeURIComponent(parsed.payload);
+            const png = await rasterizeSvgStringToPng(svgXml, rawW, rawH);
+            if (png && png.data) {
+              return png.data;
+            }
+          } catch {
+            return null;
+          }
+        }
+      }
+
+      return null;
+    }
+
+    if (tag === 'svg') {
+      try {
+        const { svgXml, srcW, srcH } = serializeClonedInlineSvg(el);
+        const png = await rasterizeSvgStringToPng(svgXml, srcW, srcH);
+        return png && png.data ? png.data : null;
+      } catch {
+        return null;
+      }
+    }
+
+    if (tag === 'canvas') {
+      const { width: rawW, height: rawH } = getElementDimensions(el);
+      const srcW = el.width || rawW;
+      const srcH = el.height || rawH;
+      if (!srcW || !srcH) {
+        return null;
+      }
+      try {
+        const { width, height } = computeClampedSize(srcW, srcH, 1);
+        const { canvas, ctx } = createWhiteBackedCanvas(width, height);
+        ctx.drawImage(el, 0, 0, width, height);
+        const dataUrl = canvas.toDataURL('image/png');
+        const parsed = parseDataUrl(dataUrl);
+        return parsed && parsed.payload ? parsed.payload : null;
+      } catch {
+        return null;
+      }
+    }
+
+    return null;
   }
 
   function resolveAbsoluteUrl(urlStr) {
+    if (!urlStr) return null;
     try {
       return new URL(urlStr, window.location.href).href;
     } catch {
@@ -1248,125 +1405,381 @@
     }
   }
 
-  async function extractImgItem(imgEl, mediaId) {
-    await waitForImgReady(imgEl);
+  function getOptionOrdinal(inputEl, container) {
+    if (!inputEl || !container || typeof container.querySelectorAll !== 'function') {
+      return 0;
+    }
+    const tag = inputEl.tagName;
+    if (tag === 'INPUT') {
+      const type = (inputEl.getAttribute('type') || '').toLowerCase();
+      if (type === 'radio') {
+        const name = (inputEl.getAttribute('name') || '').trim();
+        const selector = name
+          ? `input[type="radio"][name="${cssEscape(name)}"]`
+          : 'input[type="radio"]';
+        const peers = Array.from(container.querySelectorAll(selector));
+        const idx = peers.indexOf(inputEl);
+        return idx >= 0 ? idx + 1 : 0;
+      }
+      if (type === 'checkbox') {
+        const peers = Array.from(container.querySelectorAll('input[type="checkbox"]'));
+        const idx = peers.indexOf(inputEl);
+        return idx >= 0 ? idx + 1 : 0;
+      }
+    }
+    const fieldId = inputEl.getAttribute('data-qa-field-id');
+    if (fieldId) {
+      const peers = Array.from(container.querySelectorAll('[data-qa-field-id]'));
+      const idx = peers.indexOf(inputEl);
+      return idx >= 0 ? idx + 1 : 0;
+    }
+    return 0;
+  }
+
+  function describeAssociatedOptionControl(controlEl, container) {
+    if (!controlEl) return '';
+    const fieldId = controlEl.getAttribute('data-qa-field-id') || '';
+    const tag = controlEl.tagName;
+    const type = tag === 'INPUT' ? (controlEl.getAttribute('type') || '').toLowerCase() : '';
+    const ordinal = getOptionOrdinal(controlEl, container);
+    const kindLabel =
+      type === 'radio'
+        ? 'radio option'
+        : type === 'checkbox'
+          ? 'checkbox option'
+          : 'option';
+    const numPart = ordinal > 0 ? ` #${ordinal}` : '';
+    const idPart = fieldId ? ` (${fieldId})` : '';
+    return `Inside ${kindLabel}${numPart}${idPart}`;
+  }
+
+  function findOptionControlForElement(el, container) {
+    if (!el || !container) return null;
+
+    // 1. Inside an explicit <label> (wrapping input or linked via `for`)
+    const labelEl = safeClosest(el, 'label');
+    if (labelEl && container.contains(labelEl)) {
+      const nestedInput = labelEl.querySelector('input[type="radio"], input[type="checkbox"]');
+      if (nestedInput) return nestedInput;
+      const forId = (labelEl.getAttribute('for') || '').trim();
+      if (forId) {
+        const linked = document.getElementById(forId);
+        if (linked && linked.tagName === 'INPUT') return linked;
+      }
+    }
+
+    // 2. Inside a clickable option widget or role=radio/checkbox/option
+    const roleOption = safeClosest(
+      el,
+      '[role="radio"], [role="checkbox"], [role="option"], .gxs-answer-button, .clickable-choice, [data-qa-clickable]'
+    );
+    if (roleOption && container.contains(roleOption)) {
+      const innerInput = roleOption.querySelector('input[type="radio"], input[type="checkbox"]');
+      return innerInput || roleOption;
+    }
+
+    // 3. Inside a single-option wrapper (li, option div, etc.) containing exactly 1 radio/checkbox
+    let cur = el.parentElement;
+    let depth = 0;
+    while (cur && cur !== container && depth < 5) {
+      if (cur.tagName === 'TD' || cur.tagName === 'TH' || cur.tagName === 'TR' || cur.tagName === 'TABLE') {
+        break;
+      }
+      const choices = cur.querySelectorAll('input[type="radio"], input[type="checkbox"]');
+      if (choices.length === 1) {
+        return choices[0];
+      }
+      if (choices.length > 1) {
+        break;
+      }
+      cur = cur.parentElement;
+      depth++;
+    }
+
+    return null;
+  }
+
+  function describeTableCellContext(cellEl, container) {
+    if (!cellEl) return '';
+    const tr = safeClosest(cellEl, 'tr');
+    const table = safeClosest(cellEl, 'table');
+    if (!tr || !table || !container.contains(table)) return '';
+
+    const rows = Array.from(table.querySelectorAll('tr')).filter((r) => safeClosest(r, 'table') === table);
+    const rowIdx = rows.indexOf(tr);
+    const cells = Array.from(tr.children).filter((c) => c.tagName === 'TD' || c.tagName === 'TH');
+    const colIdx = cells.indexOf(cellEl);
+
+    const rowChoices = tr.querySelectorAll('input[type="radio"], input[type="checkbox"]');
+    const posStr = rowIdx >= 0 && colIdx >= 0 ? `table row ${rowIdx + 1}, col ${colIdx + 1}` : 'table cell';
+
+    if (rowChoices.length === 1) {
+      const optionDesc = describeAssociatedOptionControl(rowChoices[0], container);
+      return `${optionDesc}, ${posStr}`;
+    }
+
+    let headerHint = '';
+    if (rows.length > 1 && rowIdx > 0 && colIdx >= 0) {
+      const headerCells = Array.from(rows[0].children).filter((c) => c.tagName === 'TD' || c.tagName === 'TH');
+      const headerCell = headerCells[colIdx];
+      if (headerCell) {
+        const text = normalizeInlineText(headerCell.textContent || '').trim();
+        if (text && text.length <= 40) {
+          headerHint = `, column "${text}"`;
+        }
+      }
+    }
+
+    return `Inside ${posStr}${headerHint}`;
+  }
+
+  /**
+   * Determine concise DOM context for an image/SVG/canvas so the LLM unambiguously
+   * maps diagrams and graphs to the right radio/checkbox option, table cell, or DnD tile.
+   */
+  function getNearbyContext(el, container) {
+    if (!el || !container) return '';
+
+    // 1. Draggable tile or dropzone
+    const dragEl = safeClosest(el, '[data-qa-drag-id]');
+    if (dragEl && container.contains(dragEl)) {
+      const dragId = dragEl.getAttribute('data-qa-drag-id');
+      return `Inside draggable item ${dragId}`;
+    }
+    const dropEl = safeClosest(el, '[data-qa-drop-id]');
+    if (dropEl && container.contains(dropEl)) {
+      const dropId = dropEl.getAttribute('data-qa-drop-id');
+      return `Inside drop zone ${dropId}`;
+    }
+
+    // 2. Radio / checkbox label or single-option container
+    const optionControl = findOptionControlForElement(el, container);
+    if (optionControl) {
+      return describeAssociatedOptionControl(optionControl, container);
+    }
+
+    // 3. Table cell (also checks if the table row pairs a radio/checkbox with this image)
+    const cellEl = safeClosest(el, 'td, th');
+    if (cellEl && container.contains(cellEl)) {
+      const tableDesc = describeTableCellContext(cellEl, container);
+      if (tableDesc) return tableDesc;
+    }
+
+    // 4. <figure> with <figcaption>
+    const figureEl = safeClosest(el, 'figure');
+    if (figureEl && container.contains(figureEl)) {
+      const caption = figureEl.querySelector('figcaption');
+      const capText = caption ? normalizeInlineText(caption.textContent || '').trim() : '';
+      if (capText) {
+        return `Figure: ${capText.slice(0, 80)}`;
+      }
+    }
+
+    return '';
+  }
+
+  async function extractInlineSvgItem(svgEl, mediaId, container) {
+    const { width: rawW, height: rawH } = getElementDimensions(svgEl);
+    const alt =
+      (svgEl.getAttribute('aria-label') ||
+        (svgEl.querySelector('title') && svgEl.querySelector('title').textContent) ||
+        '').trim();
+    const nearbyContext = getNearbyContext(svgEl, container);
+
+    const base64 = await captureElementToPngBase64(svgEl);
+    if (base64) {
+      const { width, height } = computeClampedSize(rawW || 300, rawH || 150, SVG_MAX_SCALE);
+      return {
+        id: mediaId,
+        label: mediaId,
+        marker: `[IMAGE: ${mediaId}]`,
+        type: 'base64',
+        sourceTag: 'svg',
+        mimeType: 'image/png',
+        base64,
+        data: base64,
+        dataUrl: `data:image/png;base64,${base64}`,
+        url: null,
+        width,
+        height,
+        alt,
+        nearbyContext,
+      };
+    }
+
+    let svgXml = '';
+    try {
+      svgXml = serializeClonedInlineSvg(svgEl).svgXml;
+    } catch {
+      svgXml = '';
+    }
+
+    return {
+      id: mediaId,
+      label: mediaId,
+      marker: `[IMAGE: ${mediaId}]`,
+      type: 'svg_error',
+      sourceTag: 'svg',
+      mimeType: 'image/png',
+      base64: null,
+      data: null,
+      url: null,
+      svgText: svgXml,
+      width: Math.round(rawW),
+      height: Math.round(rawH),
+      alt,
+      nearbyContext,
+      error: 'Inline SVG rasterization failed',
+    };
+  }
+
+  async function extractCanvasItem(canvasEl, mediaId, container) {
+    const { width: rawW, height: rawH } = getElementDimensions(canvasEl);
+    const srcW = canvasEl.width || rawW || 300;
+    const srcH = canvasEl.height || rawH || 150;
+    const { width, height } = computeClampedSize(srcW, srcH, 1);
+    const alt = (canvasEl.getAttribute('aria-label') || canvasEl.getAttribute('title') || '').trim();
+    const nearbyContext = getNearbyContext(canvasEl, container);
+
+    const base64 = await captureElementToPngBase64(canvasEl);
+    if (base64) {
+      return {
+        id: mediaId,
+        label: mediaId,
+        marker: `[IMAGE: ${mediaId}]`,
+        type: 'base64',
+        sourceTag: 'canvas',
+        mimeType: 'image/png',
+        base64,
+        data: base64,
+        dataUrl: `data:image/png;base64,${base64}`,
+        url: null,
+        width,
+        height,
+        alt,
+        nearbyContext,
+      };
+    }
+
+    return {
+      id: mediaId,
+      label: mediaId,
+      marker: `[IMAGE: ${mediaId}]`,
+      type: 'canvas_error',
+      sourceTag: 'canvas',
+      mimeType: 'image/png',
+      base64: null,
+      data: null,
+      url: null,
+      width,
+      height,
+      alt,
+      nearbyContext,
+      error: 'Canvas export failed (possibly tainted)',
+    };
+  }
+
+  async function extractImgItem(imgEl, mediaId, container) {
+    const base64 = await captureElementToPngBase64(imgEl);
 
     const rawSrc = (imgEl.currentSrc || imgEl.src || imgEl.getAttribute('src') || '').trim();
     const alt = (imgEl.getAttribute('alt') || imgEl.getAttribute('title') || '').trim();
     const { width: rawW, height: rawH } = getElementDimensions(imgEl);
+    const nearbyContext = getNearbyContext(imgEl, container);
+    const absoluteUrl = /^data:/i.test(rawSrc) ? rawSrc : resolveAbsoluteUrl(rawSrc);
 
-    // Case 1: Already a data: URL
+    if (base64) {
+      const srcW = imgEl.naturalWidth || rawW || 300;
+      const srcH = imgEl.naturalHeight || rawH || 150;
+      const { width, height } = computeClampedSize(srcW, srcH, 1);
+      return {
+        id: mediaId,
+        label: mediaId,
+        marker: `[IMAGE: ${mediaId}]`,
+        type: 'base64',
+        sourceTag: 'img',
+        mimeType: 'image/png',
+        base64,
+        data: base64,
+        dataUrl: `data:image/png;base64,${base64}`,
+        url: absoluteUrl,
+        width,
+        height,
+        alt,
+        nearbyContext,
+      };
+    }
+
+    // Fallback: if src is already a raster data:image/...;base64 URL and canvas capture was unavailable
     if (/^data:/i.test(rawSrc)) {
       const parsed = parseDataUrl(rawSrc);
-      if (parsed && parsed.mimeType === 'image/svg+xml') {
-        // Rasterize inline SVG data URL onto white-backed PNG for vision model compatibility
-        try {
-          const svgXml = parsed.isBase64
-            ? base64ToUtf8(parsed.payload)
-            : decodeURIComponent(parsed.payload);
-          const png = await rasterizeSvgStringToPng(svgXml, rawW, rawH);
-          return {
-            id: mediaId,
-            marker: `[IMAGE: ${mediaId}]`,
-            type: 'base64',
-            sourceTag: 'img',
-            mimeType: png.mimeType,
-            data: png.data,
-            dataUrl: png.dataUrl,
-            width: png.width,
-            height: png.height,
-            alt,
-          };
-        } catch {
-          // Fall through to returning data URL directly if rasterization fails
-        }
-      }
-
-      if (parsed && parsed.isBase64) {
+      if (parsed && parsed.isBase64 && parsed.payload && parsed.mimeType !== 'image/svg+xml') {
         return {
           id: mediaId,
+          label: mediaId,
           marker: `[IMAGE: ${mediaId}]`,
           type: 'base64',
           sourceTag: 'img',
           mimeType: parsed.mimeType,
+          base64: parsed.payload,
           data: parsed.payload,
           dataUrl: rawSrc,
+          url: rawSrc,
           width: Math.round(rawW),
           height: Math.round(rawH),
           alt,
+          nearbyContext,
         };
       }
-
-      return {
-        id: mediaId,
-        marker: `[IMAGE: ${mediaId}]`,
-        type: 'url',
-        sourceTag: 'img',
-        url: rawSrc,
-        width: Math.round(rawW),
-        height: Math.round(rawH),
-        alt,
-      };
     }
 
-    const absoluteUrl = resolveAbsoluteUrl(rawSrc);
-
-    // Case 2: Same-origin image — attempt white-backed canvas export
-    const isSameOriginSvg = /\.svg(?:[?#]|$)/i.test(absoluteUrl);
-    const drawW = imgEl.naturalWidth > 0 ? imgEl.naturalWidth : isSameOriginSvg ? rawW : 0;
-    const drawH = imgEl.naturalHeight > 0 ? imgEl.naturalHeight : isSameOriginSvg ? rawH : 0;
-    if (isSameOriginUrl(absoluteUrl) && drawW > 0 && drawH > 0) {
-      try {
-        const { width, height } = computeClampedSize(drawW, drawH, 1);
-        const { canvas, ctx } = createWhiteBackedCanvas(width, height);
-        ctx.drawImage(imgEl, 0, 0, width, height);
-        const dataUrl = canvas.toDataURL('image/png');
-        const parsed = parseDataUrl(dataUrl);
-        if (parsed && parsed.payload) {
-          return {
-            id: mediaId,
-            marker: `[IMAGE: ${mediaId}]`,
-            type: 'base64',
-            sourceTag: 'img',
-            mimeType: 'image/png',
-            data: parsed.payload,
-            dataUrl,
-            width,
-            height,
-            alt,
-          };
-        }
-      } catch {
-        // Canvas tainted or unavailable — fall back to URL for background.js fetch
-      }
-    }
-
-    // Case 3: Cross-origin or fallback URL (background.js will fetch without CORS restrictions)
+    // Cross-origin (SecurityError) or unloaded image -> pass absolute URL for background.js fallback fetch
     return {
       id: mediaId,
+      label: mediaId,
       marker: `[IMAGE: ${mediaId}]`,
       type: 'url',
       sourceTag: 'img',
+      mimeType: 'image/png',
+      base64: null,
+      data: null,
       url: absoluteUrl,
       width: Math.round(rawW),
       height: Math.round(rawH),
       alt,
+      nearbyContext,
     };
   }
 
-  async function extractMediaFromDiscovery(discovery) {
-    const tasks = discovery.elements.map((el) => {
-      const mediaId = discovery.idByElement.get(el);
-      const tag = el.tagName.toLowerCase();
-      if (tag === 'svg') {
-        return extractInlineSvgItem(el, mediaId);
+  async function extractMediaFromDiscovery(discovery, container) {
+    const prevScrollX = typeof window.scrollX === 'number' ? window.scrollX : 0;
+    const prevScrollY = typeof window.scrollY === 'number' ? window.scrollY : 0;
+
+    try {
+      const tasks = discovery.elements.map((el) => {
+        const mediaId = discovery.idByElement.get(el);
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'svg') {
+          return extractInlineSvgItem(el, mediaId, container);
+        }
+        if (tag === 'canvas') {
+          return extractCanvasItem(el, mediaId, container);
+        }
+        return extractImgItem(el, mediaId, container);
+      });
+      return await Promise.all(tasks);
+    } finally {
+      if (
+        typeof window.scrollTo === 'function' &&
+        (window.scrollX !== prevScrollX || window.scrollY !== prevScrollY)
+      ) {
+        try {
+          window.scrollTo(prevScrollX, prevScrollY);
+        } catch {
+          // Ignore scroll restore errors
+        }
       }
-      if (tag === 'canvas') {
-        return Promise.resolve(extractCanvasItem(el, mediaId));
-      }
-      return extractImgItem(el, mediaId);
-    });
-    return Promise.all(tasks);
+    }
   }
 
   /**
@@ -1376,15 +1789,114 @@
   async function extractMedia(container) {
     if (!container) return [];
     const discovery = discoverMediaElements(container);
-    return extractMediaFromDiscovery(discovery);
+    return extractMediaFromDiscovery(discovery, container);
   }
 
   // ---------------------------------------------------------------------------
   // 4. Field, Drag/Drop, Sortable & Rich Text Serializer
   // ---------------------------------------------------------------------------
 
-  function isYklSelectWrapper(el) {
-    return safeMatches(el, '.ykl-select') && Boolean(el.querySelector('select'));
+  function findLinkedListboxForDropdown(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return null;
+    const sources = [el];
+    const innerTrigger = el.querySelector('[aria-controls], [aria-owns]');
+    if (innerTrigger && innerTrigger !== el) {
+      sources.push(innerTrigger);
+    }
+    for (const src of sources) {
+      const refIds = `${src.getAttribute('aria-controls') || ''} ${src.getAttribute('aria-owns') || ''}`
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      for (const id of refIds) {
+        const target = document.getElementById(id);
+        if (
+          target &&
+          (safeMatches(target, CUSTOM_DROPDOWN_LIST_SELECTOR) ||
+            Boolean(target.querySelector(CUSTOM_DROPDOWN_OPTION_SELECTOR)))
+        ) {
+          return target;
+        }
+      }
+    }
+    return el.querySelector(CUSTOM_DROPDOWN_LIST_SELECTOR);
+  }
+
+  function findAssociatedHiddenSelect(wrapper, consumedNodes) {
+    if (!wrapper || wrapper.nodeType !== Node.ELEMENT_NODE) return null;
+    const innerSelect = wrapper.querySelector('select');
+    if (innerSelect && (!consumedNodes || !consumedNodes.has(innerSelect))) {
+      return innerSelect;
+    }
+    for (const sib of [wrapper.previousElementSibling, wrapper.nextElementSibling]) {
+      if (
+        sib &&
+        sib.tagName === 'SELECT' &&
+        isExplicitlyHidden(sib) &&
+        (!consumedNodes || !consumedNodes.has(sib))
+      ) {
+        return sib;
+      }
+    }
+    return null;
+  }
+
+  function getCustomDropdownKind(el, container) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return null;
+    if (el === container) return null;
+    const tag = el.tagName;
+    if (tag === 'FORM' || tag === 'BODY' || tag === 'MAIN' || tag === 'SELECT') return null;
+
+    if (safeMatches(el, '.ykl-select')) return 'ykl-select';
+    if (safeMatches(el, '.gxs-select')) return 'gxs-select';
+    if (safeMatches(el, '.custom-select')) return 'custom-select';
+    if (safeMatches(el, '[data-custom-select]')) return 'custom-select';
+
+    if ((el.getAttribute('role') || '').toLowerCase() === 'combobox') {
+      if (tag === 'INPUT') {
+        const inputType = (el.getAttribute('type') || 'text').toLowerCase();
+        if (inputType !== 'hidden') {
+          // Only treat text-like <input role="combobox"> as a dropdown if it has a linked listbox/options
+          const listbox = findLinkedListboxForDropdown(el);
+          if (!listbox) return null;
+        }
+      }
+      return 'combobox';
+    }
+
+    // Generic custom dropdown container heuristic: holds a trigger + an options list/options
+    if (
+      tag === 'TABLE' ||
+      tag === 'THEAD' ||
+      tag === 'TBODY' ||
+      tag === 'TFOOT' ||
+      tag === 'TR' ||
+      tag === 'UL' ||
+      tag === 'OL' ||
+      tag === 'SECTION' ||
+      tag === 'ARTICLE' ||
+      tag === 'FIELDSET'
+    ) {
+      return null;
+    }
+
+    const triggers = el.querySelectorAll(CUSTOM_DROPDOWN_TRIGGER_SELECTOR);
+    if (triggers.length !== 1) return null;
+
+    const hasListOrOptions = Boolean(
+      el.querySelector(CUSTOM_DROPDOWN_LIST_SELECTOR) ||
+        el.querySelector(CUSTOM_DROPDOWN_OPTION_SELECTOR)
+    );
+    if (!hasListOrOptions) return null;
+
+    // Avoid swallowing multi-control containers (e.g. a whole question block)
+    if (el.querySelectorAll('select').length > 1) return null;
+    const unrelatedInputs = el.querySelectorAll(
+      'textarea, input:not([type="hidden"]):not([role="combobox"])'
+    );
+    if (unrelatedInputs.length > 0) return null;
+
+    return 'custom-dropdown';
   }
 
   function isMathQuillEditor(el) {
@@ -1456,7 +1968,14 @@
   function isClickableChoiceWidget(el, container) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     if (isInsideIgnoredChrome(el, container)) return false;
-    if (safeClosest(el, '.ykl-select, .task-buttons, .answer-box-header')) return false;
+    if (
+      safeClosest(
+        el,
+        '.ykl-select, .gxs-select, .custom-select, [role="combobox"], [role="listbox"], .task-buttons, .answer-box-header'
+      )
+    ) {
+      return false;
+    }
     if (isYaKlassDndOption(el) || isYaKlassDndField(el)) return false;
 
     const tag = el.tagName;
@@ -1534,6 +2053,7 @@
     const dropZones = [];
     const dragItemMap = {};
     const dropZoneMap = {};
+    const selectFieldMap = {};
 
     const radioGroupByKey = new Map();
     const anonRadioGroupIds = new WeakMap();
@@ -1806,34 +2326,250 @@
       return fieldId;
     }
 
-    function registerSelectField(selectEl, customWrapperKind = null) {
-      const fieldId = nextFieldId();
-      selectEl.setAttribute('data-qa-field-id', fieldId);
+    /**
+     * Extract and normalize text for a dropdown `<option>` or custom option item
+     * (`.ykl-select__option`, `[role="option"]`, etc.) without skipping hidden menus.
+     * Decodes custom-font text nodes via `window.__YK_QA__.normalizer.getNormalizedTextForNode`.
+     */
+    function extractDropdownOptionText(optEl) {
+      if (!optEl) return '';
+      if (optEl.tagName === 'OPTION') {
+        const parts = [];
+        for (const child of optEl.childNodes) {
+          if (child.nodeType === Node.TEXT_NODE) {
+            parts.push(getNormalizedTextNodeValue(child));
+          } else if (child.nodeType === Node.ELEMENT_NODE && !isIgnoredElement(child)) {
+            parts.push(child.textContent || '');
+          }
+        }
+        const raw = parts.length > 0 ? parts.join('') : optEl.textContent || '';
+        return normalizeInlineText(raw).trim();
+      }
 
-      const allOptions = Array.from(selectEl.options || selectEl.querySelectorAll('option')).map((opt) => ({
-        value: opt.value ?? '',
-        text: normalizeInlineText(opt.textContent || '').trim(),
-        selected: Boolean(opt.selected),
-        disabled: Boolean(opt.disabled),
+      const localConsumed = new WeakSet();
+      const parts = [];
+
+      function walkOption(node) {
+        if (!node || localConsumed.has(node)) return;
+        if (node.nodeType === Node.TEXT_NODE) {
+          parts.push(getNormalizedTextNodeValue(node));
+          return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+        if (isIgnoredElement(node)) return;
+        if (node.tagName === 'BR') {
+          parts.push(' ');
+          return;
+        }
+        // Skip only genuine inline decoy children explicitly hidden inside the option itself
+        // (do NOT skip because a parent menu is display:none or visibility:hidden)
+        if (node !== optEl && (node.hidden || (node.style && node.style.display === 'none'))) {
+          return;
+        }
+        if (mediaDiscovery.idByElement.has(node)) {
+          parts.push(`[IMAGE: ${mediaDiscovery.idByElement.get(node)}]`);
+          return;
+        }
+        const mathResult = trySerializeMathNode(node, localConsumed);
+        if (mathResult !== null) {
+          parts.push(mathResult);
+          return;
+        }
+        for (const child of node.childNodes) {
+          walkOption(child);
+        }
+      }
+
+      walkOption(optEl);
+      return normalizeInlineText(parts.join('')).trim();
+    }
+
+    function collectCustomOptionElements(wrapperEl, linkedListbox) {
+      const seen = new Set();
+      const rawCandidates = [];
+
+      const collectFrom = (root) => {
+        if (!root || typeof root.querySelectorAll !== 'function') return;
+        const nodes = root.querySelectorAll(CUSTOM_DROPDOWN_OPTION_SELECTOR);
+        for (const node of nodes) {
+          if (node === wrapperEl || seen.has(node)) continue;
+          if (isIgnoredElement(node)) continue;
+          // Avoid picking a container that wraps nested option items
+          if (node.querySelector(CUSTOM_DROPDOWN_OPTION_SELECTOR)) continue;
+          seen.add(node);
+          rawCandidates.push(node);
+        }
+      };
+
+      collectFrom(wrapperEl);
+      if (linkedListbox && linkedListbox !== wrapperEl) {
+        collectFrom(linkedListbox);
+      }
+
+      return rawCandidates;
+    }
+
+    function registerDropdownField(rootEl, customWrapperKind = null) {
+      const fieldId = nextFieldId();
+      const isCustom = Boolean(customWrapperKind);
+
+      const selectEl =
+        rootEl.tagName === 'SELECT' ? rootEl : findAssociatedHiddenSelect(rootEl, consumedNodes);
+      const hiddenInputEl =
+        isCustom && rootEl.tagName !== 'SELECT' ? rootEl.querySelector('input[type="hidden"]') : null;
+      const linkedListbox = isCustom ? findLinkedListboxForDropdown(rootEl) : null;
+
+      // Mark primary element once and consume all linked/nested dropdown internals to prevent duplication
+      rootEl.setAttribute('data-qa-field-id', fieldId);
+      if (isCustom) {
+        rootEl.setAttribute('data-qa-select-wrapper', customWrapperKind);
+      }
+      if (selectEl && selectEl !== rootEl) {
+        consumedNodes.add(selectEl);
+      }
+      if (hiddenInputEl && hiddenInputEl !== rootEl) {
+        consumedNodes.add(hiddenInputEl);
+      }
+      if (linkedListbox && linkedListbox !== rootEl && !rootEl.contains(linkedListbox)) {
+        consumedNodes.add(linkedListbox);
+      }
+
+      const customOptionEls = isCustom ? collectCustomOptionElements(rootEl, linkedListbox) : [];
+      for (const optEl of customOptionEls) {
+        consumedNodes.add(optEl);
+      }
+
+      // Build normalized option list from native <select> and/or custom option items (even when menu is closed)
+      const nativeOptionEls = selectEl
+        ? Array.from(selectEl.options || selectEl.querySelectorAll('option'))
+        : [];
+
+      let rawOptions = [];
+      if (nativeOptionEls.length > 0) {
+        const leadingBlankNative =
+          nativeOptionEls.length === customOptionEls.length + 1 &&
+          (nativeOptionEls[0].value ?? '') === '' &&
+          extractDropdownOptionText(nativeOptionEls[0]) === '';
+        const customByValue = new Map();
+        for (const cEl of customOptionEls) {
+          const cVal =
+            cEl.getAttribute('data-value') ??
+            cEl.getAttribute('data-id') ??
+            cEl.getAttribute('value') ??
+            '';
+          if (cVal !== '' && !customByValue.has(cVal)) {
+            customByValue.set(cVal, cEl);
+          }
+        }
+
+        rawOptions = nativeOptionEls.map((opt, idx) => {
+          let text = extractDropdownOptionText(opt);
+          const optVal = opt.value ?? '';
+          let pairedCustom = optVal !== '' ? customByValue.get(optVal) || null : null;
+          if (!pairedCustom && customOptionEls.length === nativeOptionEls.length) {
+            pairedCustom = customOptionEls[idx];
+          } else if (!pairedCustom && leadingBlankNative && idx > 0) {
+            pairedCustom = customOptionEls[idx - 1];
+          }
+          if (pairedCustom) {
+            const customText = extractDropdownOptionText(pairedCustom);
+            if (customText) {
+              text = customText;
+            }
+          }
+          return {
+            value: optVal,
+            text,
+            selected: Boolean(opt.selected),
+            disabled: Boolean(opt.disabled),
+          };
+        });
+      } else if (customOptionEls.length > 0) {
+        rawOptions = customOptionEls.map((optEl) => {
+          const text = extractDropdownOptionText(optEl);
+          const rawVal =
+            optEl.getAttribute('data-value') ??
+            optEl.getAttribute('data-id') ??
+            optEl.getAttribute('value') ??
+            '';
+          const selected =
+            optEl.getAttribute('aria-selected') === 'true' ||
+            safeMatches(optEl, '.selected, .active, .is-selected, .ykl-select__option--selected');
+          const disabled =
+            Boolean(optEl.disabled) ||
+            optEl.getAttribute('aria-disabled') === 'true' ||
+            safeMatches(optEl, '.disabled, .is-disabled');
+          return {
+            value: rawVal,
+            text,
+            selected,
+            disabled,
+          };
+        });
+      }
+
+      // Filter out completely blank placeholder options unless all options are blank
+      const nonEmptyOptions = rawOptions.filter((o) => o.value !== '' || o.text !== '');
+      const filteredOptions = nonEmptyOptions.length > 0 ? nonEmptyOptions : rawOptions;
+      const options = filteredOptions.map((o, idx) => ({
+        index: idx,
+        value: o.value,
+        text: o.text,
+        selected: o.selected,
+        disabled: o.disabled,
       }));
 
-      // Filter out completely blank placeholder `<option></option>` unless all options are blank
-      const nonEmptyOptions = allOptions.filter((o) => o.value !== '' || o.text !== '');
-      const options = nonEmptyOptions.length > 0 ? nonEmptyOptions : allOptions;
+      const triggerEl = isCustom
+        ? rootEl.querySelector(CUSTOM_DROPDOWN_TRIGGER_SELECTOR) || rootEl
+        : null;
+      const selectedOpt = options.find((o) => o.selected);
+      const currentValue =
+        (selectEl && typeof selectEl.value === 'string' ? selectEl.value : '') ||
+        (hiddenInputEl && typeof hiddenInputEl.value === 'string' ? hiddenInputEl.value : '') ||
+        (selectedOpt ? selectedOpt.value || selectedOpt.text : '') ||
+        (triggerEl && triggerEl !== rootEl ? extractDropdownOptionText(triggerEl) : '');
+
+      const name =
+        (selectEl && selectEl.getAttribute('name')) ||
+        (hiddenInputEl && hiddenInputEl.getAttribute('name')) ||
+        rootEl.getAttribute('name') ||
+        rootEl.getAttribute('data-name') ||
+        '';
+      const domId = (selectEl && selectEl.id) || rootEl.id || '';
+      const disabled = Boolean(
+        (selectEl && selectEl.disabled) ||
+          rootEl.disabled ||
+          rootEl.getAttribute('aria-disabled') === 'true' ||
+          safeMatches(rootEl, '.disabled, .is-disabled')
+      );
+      const label =
+        (selectEl ? findAssociatedLabelText(selectEl) : '') || findAssociatedLabelText(rootEl);
+
+      selectFieldMap[fieldId] = {
+        fieldId,
+        isCustom,
+        customWrapper: customWrapperKind,
+        wrapperEl: isCustom ? rootEl : null,
+        selectEl: selectEl || null,
+        hiddenInputEl: hiddenInputEl || null,
+        listboxEl: linkedListbox || null,
+      };
 
       const field = {
         fieldId,
         type: 'select',
-        tagName: 'select',
-        name: selectEl.getAttribute('name') || '',
-        domId: selectEl.id || '',
-        value: typeof selectEl.value === 'string' ? selectEl.value : '',
-        multiple: Boolean(selectEl.multiple),
+        tagName: rootEl.tagName.toLowerCase(),
+        name,
+        domId,
+        value: currentValue,
+        multiple: Boolean(selectEl && selectEl.multiple),
         customWrapper: customWrapperKind,
+        hasNativeSelect: Boolean(selectEl),
+        hasHiddenInput: Boolean(hiddenInputEl),
         options,
-        label: findAssociatedLabelText(selectEl),
+        label,
         context: { before: '', after: '' },
-        disabled: Boolean(selectEl.disabled),
+        disabled,
       };
 
       fields.push(field);
@@ -2290,25 +3026,24 @@
         return mathOut;
       }
 
-      // 2. YaKlass custom select wrapper (`.ykl-select`) — must be checked BEFORE hidden check
-      // because YaKlass visually hides the native `<select>` inside it.
-      if (isYklSelectWrapper(node)) {
-        const selectEl = node.querySelector('select');
-        if (selectEl) {
-          consumedNodes.add(selectEl);
-          const fieldId = registerSelectField(selectEl, 'ykl-select');
-          return `[[${fieldId}]]`;
-        }
-      }
-
-      // 3. Skip hidden elements (note: native <select> outside .ykl-select is still checked below)
+      // 2. Skip genuinely hidden elements (closed dropdown menus inside a visible custom wrapper
+      //    are handled inside `registerDropdownField` without skipping their options).
       if (isExplicitlyHidden(node)) {
         return '';
       }
 
+      // 3. Custom dropdown widgets (`.ykl-select`, `[role="combobox"]`, `.gxs-select`, `.custom-select`,
+      //    or containers holding a trigger + options list). Registered ONCE and linked to any
+      //    underlying hidden `<select>` / `<input type="hidden">`.
+      const customDropdownKind = getCustomDropdownKind(node, container);
+      if (customDropdownKind) {
+        const fieldId = registerDropdownField(node, customDropdownKind);
+        return `[[${fieldId}]]`;
+      }
+
       // 4. Native form controls
       if (node.tagName === 'SELECT') {
-        const fieldId = registerSelectField(node, null);
+        const fieldId = registerDropdownField(node, null);
         return `[[${fieldId}]]`;
       }
 
@@ -2442,6 +3177,7 @@
       dropZones,
       dragItemMap,
       dropZoneMap,
+      selectFieldMap,
     };
   }
 
@@ -2504,6 +3240,7 @@
     const ykNs = (window.__YK_QA__ = window.__YK_QA__ || {});
     ykNs.dragItemMap = {};
     ykNs.dropZoneMap = {};
+    ykNs.selectFieldMap = {};
 
     const container =
       options && options.container && options.container.nodeType === Node.ELEMENT_NODE
@@ -2524,20 +3261,35 @@
       };
     }
 
+    // Ensure custom-font normalizer maps are ready before decoding option labels & text
+    if (ykNs.normalizer && typeof ykNs.normalizer.ensureReady === 'function') {
+      try {
+        await ykNs.normalizer.ensureReady(container);
+      } catch {
+        // Continue extraction even if font normalizer fails
+      }
+    }
+
     // Step 1: Strictly discover in-container media elements in DOM order so markers match indices
     const mediaDiscovery = discoverMediaElements(container);
 
     // Step 2: Walk container DOM to serialize text/math/tables and discover all interactive widgets
-    const { promptText, fields, dragItems, dropZones, dragItemMap, dropZoneMap } = serializeContainer(
-      container,
-      mediaDiscovery
-    );
+    const {
+      promptText,
+      fields,
+      dragItems,
+      dropZones,
+      dragItemMap,
+      dropZoneMap,
+      selectFieldMap,
+    } = serializeContainer(container, mediaDiscovery);
 
     ykNs.dragItemMap = dragItemMap;
     ykNs.dropZoneMap = dropZoneMap;
+    ykNs.selectFieldMap = selectFieldMap;
 
-    // Step 3: Rasterize SVGs/canvases and harvest images asynchronously
-    const mediaItems = await extractMediaFromDiscovery(mediaDiscovery);
+    // Step 3: Rasterize SVGs/canvases and harvest images asynchronously (after DOM markers are stamped)
+    const mediaItems = await extractMediaFromDiscovery(mediaDiscovery, container);
 
     return {
       pageTitle,
@@ -2558,6 +3310,7 @@
     version: VERSION,
     CONTAINER_SELECTORS,
     findTaskContainer,
+    captureElementToPngBase64,
     extractMedia,
     extractTaskContext,
     clearMarkers,

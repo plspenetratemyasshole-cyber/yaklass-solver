@@ -38,7 +38,47 @@ import {
 const MAX_IMAGE_PARTS = 15;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB safety cap per image
 const MAX_INLINE_SVG_TEXT_CHARS = 12000;
-const IMAGE_FETCH_TIMEOUT_MS = 10000;
+const IMAGE_FETCH_TIMEOUT_MS = 15000;
+const IMAGE_FETCH_RETRY_DELAY_MS = 300;
+const LAST_ANSWER_NOTE_STORAGE_KEY = 'qaLastAnswerNote';
+const AUTORUN_SETTINGS_STORAGE_KEY = 'qaAutoRunSettings';
+const AUTORUN_STATE_STORAGE_KEY = 'qaAutoRun';
+const AUTORUN_EXPIRE_MS = 2 * 60 * 60 * 1000; // 2 hours
+const AUTORUN_RPM_WINDOW_MS = 60000;
+const AUTORUN_RPM_KEEP_MS = 65000;
+
+export const DEFAULT_AUTORUN_SETTINGS = Object.freeze({
+  minSec: 15,
+  maxSec: 35,
+  maxPerMin: 4,
+  stopOnFillError: true,
+  autoFinishTest: false,
+});
+
+export const DEFAULT_AUTORUN_STATE = Object.freeze({
+  active: false,
+  startedAt: 0,
+  updatedAt: 0,
+  solvedCount: 0,
+  phase: 'idle',
+  statusText: '',
+  nextActionAt: 0,
+  requestTimestamps: [],
+  visitedTaskUrls: [],
+  lastSubmittedUrl: '',
+  sameUrlRetries: 0,
+});
+
+const VALID_AUTORUN_PHASES = new Set([
+  'idle',
+  'rpm_wait',
+  'solving',
+  'delay_wait',
+  'submitting',
+  'navigating',
+  'finished',
+  'stopped',
+]);
 const BASE64_CHUNK_SIZE = 0x2000; // 8 KB chunks avoid call-stack overflow across engines
 
 const MAX_LOG_ENTRIES = 120;
@@ -168,6 +208,7 @@ const RESPONSE_SCHEMA = {
 let budgetUpdateChain = Promise.resolve();
 let profilesUpdateChain = Promise.resolve();
 let logUpdateChain = Promise.resolve();
+let autoRunUpdateChain = Promise.resolve();
 
 /**
  * In-memory registry of known profile API keys so log redaction always masks them
@@ -673,6 +714,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onInstalle
           STORAGE_KEYS.SETTINGS,
           STORAGE_KEYS.BUDGET,
           STORAGE_KEYS.LOGS,
+          AUTORUN_SETTINGS_STORAGE_KEY,
+          AUTORUN_STATE_STORAGE_KEY,
         ])) || {};
       const initialWrite = {};
 
@@ -690,6 +733,14 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onInstalle
 
       if (!Array.isArray(stored[STORAGE_KEYS.LOGS])) {
         initialWrite[STORAGE_KEYS.LOGS] = [];
+      }
+
+      initialWrite[AUTORUN_SETTINGS_STORAGE_KEY] = normalizeAutoRunSettings(
+        stored[AUTORUN_SETTINGS_STORAGE_KEY]
+      );
+
+      if (!stored[AUTORUN_STATE_STORAGE_KEY] || typeof stored[AUTORUN_STATE_STORAGE_KEY] !== 'object') {
+        initialWrite[AUTORUN_STATE_STORAGE_KEY] = normalizeAutoRunState(null);
       }
 
       await chrome.storage.local.set(initialWrite);
@@ -894,7 +945,7 @@ async function tryTranscodeRasterToPng(buffer, mimeType) {
     const blob = new Blob([buffer], { type: mimeType });
     const bitmap = await createImageBitmap(blob);
     try {
-      const maxDim = 1400;
+      const maxDim = 1280;
       const scale = Math.min(1, maxDim / Math.max(1, bitmap.width), maxDim / Math.max(1, bitmap.height));
       const width = Math.max(1, Math.round(bitmap.width * scale));
       const height = Math.max(1, Math.round(bitmap.height * scale));
@@ -978,41 +1029,90 @@ async function fetchWithTimeout(url, init, timeoutMs) {
   }
 }
 
+function delayMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isSvgUrl(urlStr) {
+  const cleanUrl = String(urlStr || '').split(/[?#]/)[0].toLowerCase();
+  return cleanUrl.endsWith('.svg');
+}
+
+/**
+ * Fetch a remote image URL with credentials, a 15s AbortController timeout,
+ * and 1 automatic retry on timeout, network failure, or HTTP 5xx.
+ *
+ * @param {string} url
+ * @returns {Promise<{ ok: true, response: Response } | { ok: false, reason: string }>}
+ */
+async function fetchImageWithRetry(url) {
+  let lastReason = 'Image fetch failed';
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetchWithTimeout(
+        url,
+        {
+          method: 'GET',
+          credentials: 'include',
+        },
+        IMAGE_FETCH_TIMEOUT_MS
+      );
+
+      if (response.ok) {
+        return { ok: true, response };
+      }
+
+      lastReason = `HTTP ${response.status}`;
+      if (response.status >= 500 && response.status < 600 && attempt === 0) {
+        await delayMs(IMAGE_FETCH_RETRY_DELAY_MS);
+        continue;
+      }
+      return { ok: false, reason: lastReason };
+    } catch (err) {
+      const isTimeout = Boolean(err && err.name === 'AbortError');
+      lastReason = isTimeout
+        ? `Image fetch timed out (${IMAGE_FETCH_TIMEOUT_MS}ms)`
+        : (err && err.message) || 'Image fetch failed';
+      if (attempt === 0) {
+        await delayMs(IMAGE_FETCH_RETRY_DELAY_MS);
+        continue;
+      }
+      return {
+        ok: false,
+        reason: isTimeout ? `${lastReason} after retry` : lastReason,
+      };
+    }
+  }
+
+  return { ok: false, reason: lastReason };
+}
+
 /**
  * Resolve a single media item from `payload.mediaItems` into either:
- * - `{ kind: 'inlineData', id, marker, alt, mimeType, base64 }`
- * - `{ kind: 'svgText', id, marker, alt, svgText }`
- * - `{ kind: 'skipped', id, marker, alt, reason }`
+ * - `{ kind: 'inlineData', id, label, marker, alt, nearbyContext, mimeType, base64 }`
+ * - `{ kind: 'skipped', id, label, marker, alt, nearbyContext, reason }`
  *
- * Supports both `{ base64, mimeType }` and `extractor.js`'s `{ type: 'base64', data, mimeType, dataUrl }`,
- * as well as `{ type: 'url', url }` fetched from the extension background worker to bypass page CORS.
+ * Fast path: when `extractor.js` already captured `base64`, use it immediately with zero
+ * network requests. Otherwise fetch `url` with `{ credentials: 'include' }`, 15s timeout,
+ * and 1 automatic retry on timeout/5xx.
  *
  * @param {Record<string, unknown>} item
  * @param {number} index
  * @returns {Promise<Record<string, unknown>>}
  */
 async function resolveSingleMediaItem(item, index) {
-  const id = String((item && item.id) || `image_${index}`);
-  const marker = String((item && item.marker) || `[IMAGE: ${id}]`);
+  const id = String((item && (item.id || item.label)) || `image_${index}`);
+  const label = String((item && (item.label || item.id)) || id);
+  const marker = String((item && item.marker) || `[IMAGE: ${label}]`);
   const alt = typeof item?.alt === 'string' ? item.alt.trim() : '';
+  const nearbyContext = typeof item?.nearbyContext === 'string' ? item.nearbyContext.trim() : '';
 
   if (!item || typeof item !== 'object') {
-    return { kind: 'skipped', id, marker, alt, reason: 'Invalid media item' };
+    return { kind: 'skipped', id, label, marker, alt, nearbyContext, reason: 'Invalid media item' };
   }
 
-  if (item.type === 'svg_error' || item.type === 'canvas_error') {
-    if (item.type === 'svg_error' && typeof item.svgText === 'string' && item.svgText.trim()) {
-      const safeSvg = prepareSafeSvgText(item.svgText, id);
-      if (safeSvg) {
-        console.warn(`[YaKlass QA] Using SVG markup fallback for ${id} after rasterization error: ${item.error || item.type}`);
-        return { kind: 'svgText', id, marker, alt, svgText: safeSvg };
-      }
-    }
-    console.warn(`[YaKlass QA] Skipping ${id} due to extraction error: ${item.error || item.type}`);
-    return { kind: 'skipped', id, marker, alt, reason: String(item.error || item.type) };
-  }
-
-  // Case 1: Item already provides base64 payload (`item.base64`, `item.data`, or `item.dataUrl`)
+  // Case 1 (Zero-timeout fast path): Item already provides base64 payload captured by extractor.js
   let existingBase64 =
     typeof item.base64 === 'string' && item.base64.trim()
       ? item.base64.trim()
@@ -1029,23 +1129,40 @@ async function resolveSingleMediaItem(item, index) {
     }
   }
 
-  // Also handle non-base64 or base64 data: URLs passed under `{ type: 'url', url: 'data:...' }`
+  // Also handle data: URLs passed under `item.url`
   if (!existingBase64 && typeof item.url === 'string' && /^data:/i.test(item.url.trim())) {
     const parsed = parseDataUrl(item.url);
     if (parsed) {
       if (parsed.mimeType === 'image/svg+xml') {
         try {
-          const decodedSvg = parsed.isBase64
-            ? base64ToUtf8(parsed.payload)
-            : decodeURIComponent(parsed.payload);
-          const safeSvg = prepareSafeSvgText(decodedSvg, id);
-          if (safeSvg) {
-            return { kind: 'svgText', id, marker, alt, svgText: safeSvg };
+          const svgBytes = parsed.isBase64
+            ? base64ToUint8Array(parsed.payload)
+            : new TextEncoder().encode(decodeURIComponent(parsed.payload));
+          const transcoded = await tryTranscodeRasterToPng(svgBytes.buffer, 'image/svg+xml');
+          if (transcoded && transcoded.base64) {
+            return {
+              kind: 'inlineData',
+              id,
+              label,
+              marker,
+              alt,
+              nearbyContext,
+              mimeType: transcoded.mimeType,
+              base64: transcoded.base64,
+            };
           }
-        } catch (err) {
-          console.warn(`[YaKlass QA] Failed to decode SVG data URL for ${id}:`, err);
+        } catch {
+          // Fall through to error skip below
         }
-        return { kind: 'skipped', id, marker, alt, reason: 'Unsupported SVG data URL' };
+        return {
+          kind: 'skipped',
+          id,
+          label,
+          marker,
+          alt,
+          nearbyContext,
+          reason: 'SVG data URL could not be rasterized to PNG',
+        };
       }
       if (parsed.isBase64 && parsed.payload) {
         existingBase64 = parsed.payload;
@@ -1054,31 +1171,59 @@ async function resolveSingleMediaItem(item, index) {
     }
   }
 
-  if (existingBase64 && existingMime) {
+  if (existingBase64) {
+    if (!existingMime) {
+      try {
+        existingMime = sniffImageMimeType(base64ToUint8Array(existingBase64)) || 'image/png';
+      } catch {
+        existingMime = 'image/png';
+      }
+    }
+
     if (existingMime === 'image/svg+xml') {
       try {
-        const safeSvg = prepareSafeSvgText(base64ToUtf8(existingBase64), id);
-        if (safeSvg) {
-          return { kind: 'svgText', id, marker, alt, svgText: safeSvg };
+        const bytes = base64ToUint8Array(existingBase64);
+        const transcoded = await tryTranscodeRasterToPng(bytes.buffer, 'image/svg+xml');
+        if (transcoded && transcoded.base64) {
+          return {
+            kind: 'inlineData',
+            id,
+            label,
+            marker,
+            alt,
+            nearbyContext,
+            mimeType: transcoded.mimeType,
+            base64: transcoded.base64,
+          };
         }
-      } catch (err) {
-        console.warn(`[YaKlass QA] Failed to decode base64 SVG for ${id}:`, err);
+      } catch {
+        // Fall through to clear error
       }
-      return { kind: 'skipped', id, marker, alt, reason: 'SVG inlineData not supported' };
+      return {
+        kind: 'skipped',
+        id,
+        label,
+        marker,
+        alt,
+        nearbyContext,
+        reason: 'Unsupported inline image/svg+xml could not be rasterized to PNG',
+      };
     }
 
     if (SUPPORTED_INLINE_IMAGE_MIMES.has(existingMime)) {
       return {
         kind: 'inlineData',
         id,
+        label,
         marker,
         alt,
+        nearbyContext,
         mimeType: existingMime,
         base64: existingBase64,
       };
     }
 
-    // Attempt PNG transcoding for unsupported inline raster formats (e.g. data:image/gif;base64,...)
+    // Attempt PNG transcoding for other inline raster formats (e.g. GIF/BMP/AVIF)
     if (existingMime.startsWith('image/')) {
       try {
         const bytes = base64ToUint8Array(existingBase64);
@@ -1088,8 +1233,10 @@ async function resolveSingleMediaItem(item, index) {
             return {
               kind: 'inlineData',
               id,
+              label,
               marker,
               alt,
+              nearbyContext,
               mimeType: transcoded.mimeType,
               base64: transcoded.base64,
             };
@@ -1100,48 +1247,78 @@ async function resolveSingleMediaItem(item, index) {
       }
     }
 
-    console.warn(`[YaKlass QA] Skipping ${id} with unsupported inline MIME type "${existingMime}".`);
-    return { kind: 'skipped', id, marker, alt, reason: `Unsupported MIME type: ${existingMime}` };
+    console.warn(`[YaKlass QA] Skipping ${label} with unsupported inline MIME type "${existingMime}".`);
+    return {
+      kind: 'skipped',
+      id,
+      label,
+      marker,
+      alt,
+      nearbyContext,
+      reason: `Unsupported MIME type: ${existingMime}`,
+    };
   }
 
-  // Case 2: Remote URL — fetch from Service Worker to bypass page CORS restrictions
+  if (item.type === 'svg_error' || item.type === 'canvas_error') {
+    const reason = String(item.error || item.type);
+    console.warn(`[YaKlass QA] Skipping ${label} due to extraction error: ${reason}`);
+    return { kind: 'skipped', id, label, marker, alt, nearbyContext, reason };
+  }
+
+  // Case 2: Remote URL fallback — fetch from Service Worker with credentials, 15s timeout & 1 retry
   if (item.type === 'url' || (typeof item.url === 'string' && item.url.trim())) {
     const rawUrl = String(item.url || '').trim();
     if (!/^https?:\/\//i.test(rawUrl)) {
-      console.warn(`[YaKlass QA] Skipping ${id}: unsupported URL scheme "${rawUrl.slice(0, 32)}".`);
-      return { kind: 'skipped', id, marker, alt, reason: 'Unsupported URL scheme' };
+      console.warn(`[YaKlass QA] Skipping ${label}: unsupported URL scheme "${rawUrl.slice(0, 32)}".`);
+      return { kind: 'skipped', id, label, marker, alt, nearbyContext, reason: 'Unsupported URL scheme' };
+    }
+
+    const fetchOutcome = await fetchImageWithRetry(rawUrl);
+    if (!fetchOutcome.ok) {
+      console.warn(`[YaKlass QA] Image fetch failed for ${label} (${rawUrl}): ${fetchOutcome.reason}`);
+      return {
+        kind: 'skipped',
+        id,
+        label,
+        marker,
+        alt,
+        nearbyContext,
+        reason: `${fetchOutcome.reason} (${rawUrl})`,
+      };
     }
 
     try {
-      const response = await fetchWithTimeout(
-        rawUrl,
-        {
-          method: 'GET',
-          credentials: 'include',
-          cache: 'force-cache',
-        },
-        IMAGE_FETCH_TIMEOUT_MS
-      );
-
-      if (!response.ok) {
-        console.warn(`[YaKlass QA] Image fetch failed for ${id} (${rawUrl}): HTTP ${response.status}`);
-        return { kind: 'skipped', id, marker, alt, reason: `HTTP ${response.status}` };
-      }
-
+      const response = fetchOutcome.response;
       const contentLength = Number(response.headers.get('content-length') || '0');
       if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
-        console.warn(`[YaKlass QA] Skipping ${id}: image exceeds ${MAX_IMAGE_BYTES} bytes (${contentLength}).`);
-        return { kind: 'skipped', id, marker, alt, reason: 'Image exceeds maximum size limit' };
+        console.warn(`[YaKlass QA] Skipping ${label}: image exceeds ${MAX_IMAGE_BYTES} bytes (${contentLength}).`);
+        return {
+          kind: 'skipped',
+          id,
+          label,
+          marker,
+          alt,
+          nearbyContext,
+          reason: `Image exceeds maximum size limit (${contentLength} bytes)`,
+        };
       }
 
       const buffer = await response.arrayBuffer();
       if (buffer.byteLength === 0) {
-        console.warn(`[YaKlass QA] Skipping ${id}: empty response body.`);
-        return { kind: 'skipped', id, marker, alt, reason: 'Empty image response' };
+        console.warn(`[YaKlass QA] Skipping ${label}: empty response body.`);
+        return { kind: 'skipped', id, label, marker, alt, nearbyContext, reason: `Empty image response (${rawUrl})` };
       }
       if (buffer.byteLength > MAX_IMAGE_BYTES) {
-        console.warn(`[YaKlass QA] Skipping ${id}: downloaded image exceeds ${MAX_IMAGE_BYTES} bytes.`);
-        return { kind: 'skipped', id, marker, alt, reason: 'Image exceeds maximum size limit' };
+        console.warn(`[YaKlass QA] Skipping ${label}: downloaded image exceeds ${MAX_IMAGE_BYTES} bytes.`);
+        return {
+          kind: 'skipped',
+          id,
+          label,
+          marker,
+          alt,
+          nearbyContext,
+          reason: `Image exceeds maximum size limit (${buffer.byteLength} bytes)`,
+        };
       }
 
       const bytes = new Uint8Array(buffer);
@@ -1150,23 +1327,39 @@ async function resolveSingleMediaItem(item, index) {
         mimeType = sniffImageMimeType(bytes, rawUrl);
       }
 
-      // Handle SVG URLs safely (Gemini inlineData rejects image/svg+xml)
-      if (mimeType === 'image/svg+xml' || (!mimeType && sniffImageMimeType(bytes, rawUrl) === 'image/svg+xml')) {
-        console.warn(`[YaKlass QA] Image ${id} returned image/svg+xml; passing safe text or skipping.`);
-        const svgRaw = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-        const safeSvg = prepareSafeSvgText(svgRaw, id);
-        if (safeSvg) {
-          return { kind: 'svgText', id, marker, alt, svgText: safeSvg };
+      // Handle fetched SVG safely: convert via OffscreenCanvas if possible, otherwise fail cleanly
+      // without sending unsupported image/svg+xml bytes to the LLM.
+      const detectedSvg =
+        mimeType === 'image/svg+xml' ||
+        isSvgUrl(rawUrl) ||
+        sniffImageMimeType(bytes, rawUrl) === 'image/svg+xml';
+      if (detectedSvg) {
+        const transcoded = await tryTranscodeRasterToPng(buffer, 'image/svg+xml');
+        if (transcoded && transcoded.base64) {
+          return {
+            kind: 'inlineData',
+            id,
+            label,
+            marker,
+            alt,
+            nearbyContext,
+            mimeType: transcoded.mimeType,
+            base64: transcoded.base64,
+          };
         }
-        return { kind: 'skipped', id, marker, alt, reason: 'SVG skipped' };
+        const svgErr = `SVG image could not be converted to PNG via OffscreenCanvas (${rawUrl})`;
+        console.warn(`[YaKlass QA] ${label}: ${svgErr}`);
+        return { kind: 'skipped', id, label, marker, alt, nearbyContext, reason: svgErr };
       }
 
       if (SUPPORTED_INLINE_IMAGE_MIMES.has(mimeType)) {
         return {
           kind: 'inlineData',
           id,
+          label,
           marker,
           alt,
+          nearbyContext,
           mimeType,
           base64: arrayBufferToBase64(bytes),
         };
@@ -1179,37 +1372,55 @@ async function resolveSingleMediaItem(item, index) {
           return {
             kind: 'inlineData',
             id,
+            label,
             marker,
             alt,
+            nearbyContext,
             mimeType: transcoded.mimeType,
             base64: transcoded.base64,
           };
         }
       }
 
-      console.warn(`[YaKlass QA] Skipping ${id}: unsupported fetched MIME type "${mimeType || 'unknown'}".`);
-      return { kind: 'skipped', id, marker, alt, reason: `Unsupported MIME type: ${mimeType || 'unknown'}` };
+      console.warn(`[YaKlass QA] Skipping ${label}: unsupported fetched MIME type "${mimeType || 'unknown'}".`);
+      return {
+        kind: 'skipped',
+        id,
+        label,
+        marker,
+        alt,
+        nearbyContext,
+        reason: `Unsupported MIME type: ${mimeType || 'unknown'} (${rawUrl})`,
+      };
     } catch (err) {
-      const reason = err && err.name === 'AbortError' ? 'Image fetch timed out' : err?.message || 'Image fetch failed';
-      console.warn(`[YaKlass QA] Skipping ${id} (${rawUrl}): ${reason}`);
-      return { kind: 'skipped', id, marker, alt, reason };
+      const reason = (err && err.message) || 'Image body decode failed';
+      console.warn(`[YaKlass QA] Skipping ${label} (${rawUrl}): ${reason}`);
+      return { kind: 'skipped', id, label, marker, alt, nearbyContext, reason: `${reason} (${rawUrl})` };
     }
   }
 
-  return { kind: 'skipped', id, marker, alt, reason: 'No usable image data or URL' };
+  return { kind: 'skipped', id, label, marker, alt, nearbyContext, reason: 'No usable image data or URL' };
 }
 
 /**
- * Resolve `payload.mediaItems` concurrently while preserving DOM order and capping
- * total `inlineData` image parts at `MAX_IMAGE_PARTS`.
+ * Resolve `payload.mediaItems` concurrently while preserving DOM order, capping
+ * total `inlineData` image parts at `MAX_IMAGE_PARTS`, and tracking `imageStats`.
  *
  * @param {Array<Record<string, unknown>>} mediaItems
  * @param {number} [maxImages]
- * @returns {Promise<{ resolvedParts: Array<Record<string, unknown>>, summary: Array<Record<string, unknown>> }>}
+ * @returns {Promise<{
+ *   resolvedParts: Array<Record<string, unknown>>,
+ *   summary: Array<Record<string, unknown>>,
+ *   imageStats: { total: number, attached: number, failed: number, errors: string[] }
+ * }>}
  */
 export async function resolveMediaItems(mediaItems, maxImages = MAX_IMAGE_PARTS) {
   if (!Array.isArray(mediaItems) || mediaItems.length === 0) {
-    return { resolvedParts: [], summary: [] };
+    return {
+      resolvedParts: [],
+      summary: [],
+      imageStats: { total: 0, attached: 0, failed: 0, errors: [] },
+    };
   }
 
   const cap = Number.isFinite(Number(maxImages))
@@ -1217,61 +1428,80 @@ export async function resolveMediaItems(mediaItems, maxImages = MAX_IMAGE_PARTS)
     : MAX_IMAGE_PARTS;
   const settled = await Promise.all(
     mediaItems.map((item, idx) =>
-      resolveSingleMediaItem(item, idx).catch((err) => ({
-        kind: 'skipped',
-        id: String((item && item.id) || `image_${idx}`),
-        marker: String((item && item.marker) || `[IMAGE: image_${idx}]`),
-        alt: typeof item?.alt === 'string' ? item.alt.trim() : '',
-        reason: err && err.message ? err.message : 'Unexpected image resolution error',
-      }))
+      resolveSingleMediaItem(item, idx).catch((err) => {
+        const label = String((item && (item.label || item.id)) || `image_${idx}`);
+        return {
+          kind: 'skipped',
+          id: label,
+          label,
+          marker: String((item && item.marker) || `[IMAGE: ${label}]`),
+          alt: typeof item?.alt === 'string' ? item.alt.trim() : '',
+          nearbyContext: typeof item?.nearbyContext === 'string' ? item.nearbyContext.trim() : '',
+          reason: err && err.message ? err.message : 'Unexpected image resolution error',
+        };
+      })
     )
   );
 
   const resolvedParts = [];
   const summary = [];
+  const imageStats = {
+    total: mediaItems.length,
+    attached: 0,
+    failed: 0,
+    errors: [],
+  };
   let inlineImageCount = 0;
 
   for (const result of settled) {
+    const baseSummary = {
+      id: result.id,
+      label: result.label || result.id,
+      marker: result.marker,
+      alt: result.alt,
+      ...(result.nearbyContext ? { nearbyContext: result.nearbyContext } : {}),
+    };
+
     if (result.kind === 'inlineData') {
       if (inlineImageCount < cap) {
         inlineImageCount++;
+        imageStats.attached++;
         resolvedParts.push(result);
         summary.push({
-          id: result.id,
-          marker: result.marker,
-          alt: result.alt,
+          ...baseSummary,
           status: 'attached',
           mimeType: result.mimeType,
         });
       } else {
-        console.warn(`[YaKlass QA] Image cap (${cap}) reached; skipping ${result.id}.`);
+        const capReason = `Image cap (${cap}) reached`;
+        console.warn(`[YaKlass QA] ${capReason}; skipping ${result.label || result.id}.`);
+        imageStats.failed++;
+        imageStats.errors.push(`${result.label || result.id}: ${capReason}`);
         summary.push({
-          id: result.id,
-          marker: result.marker,
-          alt: result.alt,
+          ...baseSummary,
           status: 'skipped_cap',
         });
       }
     } else if (result.kind === 'svgText') {
       resolvedParts.push(result);
+      imageStats.attached++;
       summary.push({
-        id: result.id,
-        marker: result.marker,
-        alt: result.alt,
+        ...baseSummary,
         status: 'attached_svg_text',
       });
     } else {
+      const reason = result.reason || 'Failed to load image';
+      imageStats.failed++;
+      imageStats.errors.push(`${result.label || result.id}: ${reason}`);
       summary.push({
-        id: result.id,
-        marker: result.marker,
-        alt: result.alt,
+        ...baseSummary,
         status: 'unavailable',
-        reason: result.reason,
+        reason,
       });
     }
   }
 
-  return { resolvedParts, summary };
+  return { resolvedParts, summary, imageStats };
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,10 +1510,10 @@ export async function resolveMediaItems(mediaItems, maxImages = MAX_IMAGE_PARTS)
 
 /**
  * Extract resolved raster images from `resolveMediaItems()` into the provider
- * contract `{ label, mimeType, base64 }[]`.
+ * contract `{ label, nearbyContext, alt, mimeType, base64 }[]`.
  *
  * @param {{ resolvedParts?: Array<Record<string, any>> } | null | undefined} mediaResult
- * @returns {Array<{ label: string, mimeType: string, base64: string }>}
+ * @returns {Array<{ label: string, nearbyContext: string, alt: string, mimeType: string, base64: string }>}
  */
 export function extractResolvedImages(mediaResult) {
   if (!mediaResult || !Array.isArray(mediaResult.resolvedParts)) {
@@ -1292,11 +1522,10 @@ export function extractResolvedImages(mediaResult) {
   const images = [];
   for (const part of mediaResult.resolvedParts) {
     if (part && part.kind === 'inlineData' && part.mimeType && part.base64) {
-      const label = part.alt
-        ? `Media ${part.marker} (id: ${part.id}, alt: "${part.alt}"):`
-        : `Media ${part.marker} (id: ${part.id}):`;
       images.push({
-        label,
+        label: String(part.label || part.id || `image_${images.length}`),
+        nearbyContext: typeof part.nearbyContext === 'string' ? part.nearbyContext.trim() : '',
+        alt: typeof part.alt === 'string' ? part.alt.trim() : '',
         mimeType: part.mimeType,
         base64: part.base64,
       });
@@ -1557,6 +1786,51 @@ function classifyGeneralFailureReason(httpStatus, errorMessage) {
 }
 
 // ---------------------------------------------------------------------------
+// Persistent Answer Note (`qaLastAnswerNote`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Persist the latest analysis result / Answer Note to `chrome.storage.local.qaLastAnswerNote`
+ * so the user can always open and read it from the Shadow DOM drawer at any time.
+ *
+ * @param {Record<string, unknown>} note
+ * @returns {Promise<Record<string, any>>}
+ */
+export async function saveLastAnswerNote(note) {
+  const rawStats = note && note.imageStats && typeof note.imageStats === 'object' ? note.imageStats : null;
+  const record = {
+    ts: Number(note && note.ts) || Date.now(),
+    url: typeof note?.url === 'string' ? note.url : '',
+    ok: Boolean(note && note.ok),
+    providerName: typeof note?.providerName === 'string' ? note.providerName : '',
+    model: typeof note?.model === 'string' ? note.model : '',
+    explanation: typeof note?.explanation === 'string' ? note.explanation : '',
+    answers: Array.isArray(note?.answers) ? note.answers : [],
+    dragActions: Array.isArray(note?.dragActions) ? note.dragActions : [],
+    reorderActions: Array.isArray(note?.reorderActions) ? note.reorderActions : [],
+    failedFields: Array.isArray(note?.failedFields) ? note.failedFields : [],
+    imageStats: rawStats
+      ? {
+          total: Number(rawStats.total) || 0,
+          attached: Number(rawStats.attached) || 0,
+          failed: Number(rawStats.failed) || 0,
+          errors: Array.isArray(rawStats.errors) ? rawStats.errors.map((e) => redactSecrets(e)) : [],
+        }
+      : { total: 0, attached: 0, failed: 0, errors: [] },
+    error: typeof note?.error === 'string' ? redactSecrets(note.error) : '',
+  };
+
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    try {
+      await chrome.storage.local.set({ [LAST_ANSWER_NOTE_STORAGE_KEY]: record });
+    } catch (err) {
+      console.error('[YaKlass QA] Failed to persist qaLastAnswerNote:', err);
+    }
+  }
+  return record;
+}
+
+// ---------------------------------------------------------------------------
 // Main Vision-Aware Multi-Provider Analysis Orchestrator
 // ---------------------------------------------------------------------------
 
@@ -1564,31 +1838,39 @@ function classifyGeneralFailureReason(httpStatus, errorMessage) {
  * Execute the full multi-provider analysis pipeline for a `RUN_ANALYSIS` message payload.
  *
  * @param {Record<string, unknown>} payload
- * @returns {Promise<
- *   | {
- *       ok: true,
- *       data: { answers: any[], dragActions: any[], reorderActions: any[], explanation: string },
- *       usage: { cost: number, unknownPricing: boolean, remaining: number, totalBudget: number, totalSpent: number, totalTokens: number, requestCount: number },
- *       routeMeta: { activeProfileId: string, activeName: string, activeModel: string, providerType: string, activeIndex: number, totalEnabled: number, switches: Array<{ from: string, to: string, reason: string }> }
- *     }
- *   | {
- *       ok: false,
- *       error: string,
- *       details: string,
- *       routeMeta: { activeProfileId: string, activeName: string, activeModel: string, providerType: string, activeIndex: number, totalEnabled: number, switches: Array<{ from: string, to: string, reason: string }> }
- *     }
- * >}
+ * @param {{ tabUrl?: string }} [context]
  */
-export async function handleRunAnalysis(payload) {
+export async function handleRunAnalysis(payload, context = {}) {
   const switches = [];
   let storeSnapshot = { profiles: [], activeProfileId: '' };
+  let imageStats = { total: 0, attached: 0, failed: 0, errors: [] };
+  const taskUrl =
+    (payload && typeof payload.url === 'string' && payload.url.trim()) ||
+    (context && typeof context.tabUrl === 'string' && context.tabUrl.trim()) ||
+    '';
 
   try {
     if (!payload || typeof payload !== 'object') {
+      const errMsg = 'Missing or invalid exercise payload for analysis.';
+      await saveLastAnswerNote({
+        ts: Date.now(),
+        url: taskUrl,
+        ok: false,
+        providerName: '',
+        model: '',
+        explanation: '',
+        answers: [],
+        dragActions: [],
+        reorderActions: [],
+        failedFields: [],
+        imageStats,
+        error: errMsg,
+      });
       return {
         ok: false,
-        error: 'Missing or invalid exercise payload for analysis.',
+        error: errMsg,
         details: '',
+        imageStats,
         routeMeta: buildRouteMeta([], null, switches),
       };
     }
@@ -1606,16 +1888,47 @@ export async function handleRunAnalysis(payload) {
       await appendLog('error', noProviderMsg);
       const fallbackActive =
         storeSnapshot.profiles.find((p) => p.id === storeSnapshot.activeProfileId) || null;
+      await saveLastAnswerNote({
+        ts: Date.now(),
+        url: taskUrl,
+        ok: false,
+        providerName: fallbackActive?.name || '',
+        model: fallbackActive?.model || '',
+        explanation: '',
+        answers: [],
+        dragActions: [],
+        reorderActions: [],
+        failedFields: [],
+        imageStats,
+        error: noProviderMsg,
+      });
       return {
         ok: false,
         error: noProviderMsg,
         details: '',
+        imageStats,
         routeMeta: buildRouteMeta(storeSnapshot.profiles, fallbackActive, switches),
       };
     }
 
-    // 2. Resolve media items safely (CORS-bypassing fetch in Service Worker)
+    // 2. Resolve media items safely (fast path for DOM-captured base64 + CORS-safe fallback fetch)
     const mediaResult = await resolveMediaItems(payload.mediaItems, MAX_IMAGE_PARTS);
+    imageStats = mediaResult.imageStats || { total: 0, attached: 0, failed: 0, errors: [] };
+    if (imageStats.total > 0) {
+      if (imageStats.failed === 0) {
+        await appendLog(
+          'info',
+          `Attached ${imageStats.attached}/${imageStats.total} task image(s)`
+        );
+      } else {
+        await appendLog(
+          'warn',
+          `Attached ${imageStats.attached}/${imageStats.total} task image(s) (${imageStats.failed} failed)`,
+          imageStats.errors.join('\n')
+        );
+      }
+    }
+
     const resolvedImages = extractResolvedImages(mediaResult);
     const hasImages = resolvedImages.length > 0;
     const userPromptText = buildUserPromptText(payload, mediaResult);
@@ -1760,10 +2073,27 @@ export async function handleRunAnalysis(payload) {
         const activeRecord =
           updatedStore.profiles.find((item) => item.id === p.id) || p;
 
+        const savedNote = await saveLastAnswerNote({
+          ts: Date.now(),
+          url: taskUrl,
+          ok: true,
+          providerName: p.name,
+          model: p.model,
+          explanation: parsedData.explanation,
+          answers: parsedData.answers,
+          dragActions: parsedData.dragActions,
+          reorderActions: parsedData.reorderActions,
+          failedFields: [],
+          imageStats,
+          error: '',
+        });
+
         return {
           ok: true,
           data: parsedData,
           usage,
+          imageStats,
+          note: savedNote,
           routeMeta: buildRouteMeta(updatedStore.profiles, activeRecord, switches),
         };
       }
@@ -1895,10 +2225,27 @@ export async function handleRunAnalysis(payload) {
         ? lastErrorMessage || 'Provider request failed.'
         : `All ${attemptList.length} provider(s) failed. Last error (${lastAttemptedProfile ? `${lastAttemptedProfile.name} / ${lastAttemptedProfile.model}` : 'unknown'}): ${lastErrorMessage}`;
 
+    const savedNote = await saveLastAnswerNote({
+      ts: Date.now(),
+      url: taskUrl,
+      ok: false,
+      providerName: (lastAttemptedProfile && lastAttemptedProfile.name) || (activeProfile && activeProfile.name) || '',
+      model: (lastAttemptedProfile && lastAttemptedProfile.model) || (activeProfile && activeProfile.model) || '',
+      explanation: '',
+      answers: [],
+      dragActions: [],
+      reorderActions: [],
+      failedFields: [],
+      imageStats,
+      error: readableSummary,
+    });
+
     return {
       ok: false,
       error: readableSummary,
       details: lastRawError,
+      imageStats,
+      note: savedNote,
       routeMeta: buildRouteMeta(latestStore.profiles, activeProfile, switches),
     };
   } catch (err) {
@@ -1909,10 +2256,26 @@ export async function handleRunAnalysis(payload) {
     await appendLog('error', `Analysis pipeline error: ${errMsg}`, errDetails);
     const fallbackActive =
       storeSnapshot.profiles.find((p) => p.id === storeSnapshot.activeProfileId) || null;
+    const savedNote = await saveLastAnswerNote({
+      ts: Date.now(),
+      url: taskUrl,
+      ok: false,
+      providerName: fallbackActive?.name || '',
+      model: fallbackActive?.model || '',
+      explanation: '',
+      answers: [],
+      dragActions: [],
+      reorderActions: [],
+      failedFields: [],
+      imageStats,
+      error: errMsg,
+    });
     return {
       ok: false,
       error: errMsg,
       details: errDetails,
+      imageStats,
+      note: savedNote,
       routeMeta: buildRouteMeta(storeSnapshot.profiles, fallbackActive, switches),
     };
   }
@@ -2082,13 +2445,309 @@ export async function handleClearLogs() {
 }
 
 // ---------------------------------------------------------------------------
+// Auto-Run (Autopilot) Storage Normalization, RPM Rate Limiter & Controls
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalize `qaAutoRunSettings` to enforce the strict storage contract.
+ *
+ * @param {Record<string, unknown> | null | undefined} raw
+ * @returns {{ minSec: number, maxSec: number, maxPerMin: number, stopOnFillError: boolean, autoFinishTest: boolean }}
+ */
+export function normalizeAutoRunSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+
+  const hasMin =
+    src.minSec !== undefined && src.minSec !== null && src.minSec !== '' && typeof src.minSec !== 'boolean';
+  const rawMin = hasMin ? Number(src.minSec) : NaN;
+  const minSec = Number.isFinite(rawMin)
+    ? Math.max(3, Math.round(rawMin))
+    : DEFAULT_AUTORUN_SETTINGS.minSec;
+
+  const hasMax =
+    src.maxSec !== undefined && src.maxSec !== null && src.maxSec !== '' && typeof src.maxSec !== 'boolean';
+  const rawMax = hasMax ? Number(src.maxSec) : NaN;
+  const maxSec = Math.max(
+    minSec,
+    Number.isFinite(rawMax) ? Math.max(3, Math.round(rawMax)) : DEFAULT_AUTORUN_SETTINGS.maxSec
+  );
+
+  const hasRpm =
+    src.maxPerMin !== undefined &&
+    src.maxPerMin !== null &&
+    src.maxPerMin !== '' &&
+    typeof src.maxPerMin !== 'boolean';
+  const rawRpm = hasRpm ? Number(src.maxPerMin) : NaN;
+  const maxPerMin = Number.isFinite(rawRpm)
+    ? Math.min(60, Math.max(1, Math.floor(rawRpm)))
+    : DEFAULT_AUTORUN_SETTINGS.maxPerMin;
+
+  const stopOnFillError =
+    typeof src.stopOnFillError === 'boolean'
+      ? src.stopOnFillError
+      : DEFAULT_AUTORUN_SETTINGS.stopOnFillError;
+
+  const autoFinishTest =
+    typeof src.autoFinishTest === 'boolean'
+      ? src.autoFinishTest
+      : DEFAULT_AUTORUN_SETTINGS.autoFinishTest;
+
+  return {
+    minSec,
+    maxSec,
+    maxPerMin,
+    stopOnFillError,
+    autoFinishTest,
+  };
+}
+
+/**
+ * Filter and sort epoch-ms timestamps within `windowMs` of `now`.
+ *
+ * @param {unknown} rawList
+ * @param {number} now
+ * @param {number} windowMs
+ * @returns {number[]}
+ */
+function pruneRequestTimestamps(rawList, now, windowMs) {
+  if (!Array.isArray(rawList)) {
+    return [];
+  }
+  return rawList
+    .map((v) => Number(v))
+    .filter((ts) => Number.isFinite(ts) && ts > 0 && now - ts <= windowMs && ts <= now + 5000)
+    .sort((a, b) => a - b);
+}
+
+/**
+ * Normalize `qaAutoRun` state, auto-expiring stale active runs older than 2 hours.
+ *
+ * @param {Record<string, unknown> | null | undefined} raw
+ * @param {number} [now]
+ * @returns {Record<string, any>}
+ */
+export function normalizeAutoRunState(raw, now = Date.now()) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+
+  const rawStartedAt = Number(src.startedAt);
+  const startedAt = Number.isFinite(rawStartedAt) && rawStartedAt > 0 ? Math.floor(rawStartedAt) : 0;
+
+  const rawUpdatedAt = Number(src.updatedAt);
+  const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? Math.floor(rawUpdatedAt) : 0;
+
+  let active = Boolean(src.active);
+  let phase =
+    typeof src.phase === 'string' && VALID_AUTORUN_PHASES.has(src.phase) ? src.phase : 'idle';
+  let statusText = typeof src.statusText === 'string' ? src.statusText : '';
+  const rawNextActionAt = Number(src.nextActionAt);
+  let nextActionAt =
+    Number.isFinite(rawNextActionAt) && rawNextActionAt > 0 ? Math.floor(rawNextActionAt) : 0;
+
+  const refTs = updatedAt || startedAt;
+  if (active && refTs > 0 && now - refTs > AUTORUN_EXPIRE_MS) {
+    active = false;
+    phase = 'stopped';
+    statusText = 'Expired';
+    nextActionAt = 0;
+  }
+
+  const rawSolved = Number(src.solvedCount);
+  const solvedCount = Number.isFinite(rawSolved) && rawSolved >= 0 ? Math.floor(rawSolved) : 0;
+
+  const rawRetries = Number(src.sameUrlRetries);
+  const sameUrlRetries = Number.isFinite(rawRetries) && rawRetries >= 0 ? Math.floor(rawRetries) : 0;
+
+  const requestTimestamps = pruneRequestTimestamps(src.requestTimestamps, now, AUTORUN_RPM_KEEP_MS);
+  const visitedTaskUrls = Array.isArray(src.visitedTaskUrls)
+    ? src.visitedTaskUrls.filter((u) => typeof u === 'string' && u.trim().length > 0)
+    : [];
+  const lastSubmittedUrl = typeof src.lastSubmittedUrl === 'string' ? src.lastSubmittedUrl : '';
+
+  return {
+    active,
+    startedAt,
+    updatedAt,
+    solvedCount,
+    phase,
+    statusText,
+    nextActionAt,
+    requestTimestamps,
+    visitedTaskUrls,
+    lastSubmittedUrl,
+    sameUrlRetries,
+  };
+}
+
+/**
+ * Forward `{ type: 'AUTORUN_TICK' }` to the sender tab or currently active tab.
+ *
+ * @param {chrome.runtime.MessageSender | undefined} sender
+ */
+async function notifyActiveTabAutoRunTick(sender) {
+  if (typeof chrome === 'undefined' || !chrome.tabs || typeof chrome.tabs.sendMessage !== 'function') {
+    return;
+  }
+
+  let targetTabId =
+    sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+
+  if (targetTabId === null && typeof chrome.tabs.query === 'function') {
+    try {
+      let tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!Array.isArray(tabs) || tabs.length === 0) {
+        tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      }
+      if (Array.isArray(tabs) && tabs[0] && typeof tabs[0].id === 'number') {
+        targetTabId = tabs[0].id;
+      }
+    } catch {
+      targetTabId = null;
+    }
+  }
+
+  if (targetTabId !== null) {
+    try {
+      await chrome.tabs.sendMessage(targetTabId, { type: 'AUTORUN_TICK' });
+    } catch {
+      // Tab may have closed, navigated, or not match content script host permissions
+    }
+  }
+}
+
+/**
+ * Initialize `qaAutoRun` with `active: true`, reset run counters while keeping recent
+ * `requestTimestamps` within the last 65 seconds, log to `qaLogs`, and notify the active tab.
+ *
+ * @param {chrome.runtime.MessageSender} [sender]
+ * @returns {Promise<{ ok: true, state: Record<string, any> }>}
+ */
+export function handleStartAutoRun(sender) {
+  const runStart = async () => {
+    const now = Date.now();
+    const stored =
+      (await chrome.storage.local.get([AUTORUN_STATE_STORAGE_KEY, AUTORUN_SETTINGS_STORAGE_KEY])) ||
+      {};
+    const prev = normalizeAutoRunState(stored[AUTORUN_STATE_STORAGE_KEY], now);
+    const recentTimestamps = pruneRequestTimestamps(
+      prev.requestTimestamps,
+      now,
+      AUTORUN_RPM_KEEP_MS
+    );
+
+    const nextState = {
+      active: true,
+      startedAt: now,
+      updatedAt: now,
+      solvedCount: 0,
+      phase: 'idle',
+      statusText: 'Starting Auto-Run...',
+      nextActionAt: 0,
+      requestTimestamps: recentTimestamps,
+      visitedTaskUrls: [],
+      lastSubmittedUrl: '',
+      sameUrlRetries: 0,
+    };
+
+    const writePayload = { [AUTORUN_STATE_STORAGE_KEY]: nextState };
+    if (!stored[AUTORUN_SETTINGS_STORAGE_KEY] || typeof stored[AUTORUN_SETTINGS_STORAGE_KEY] !== 'object') {
+      writePayload[AUTORUN_SETTINGS_STORAGE_KEY] = { ...DEFAULT_AUTORUN_SETTINGS };
+    }
+
+    await chrome.storage.local.set(writePayload);
+    await appendLog('info', 'Auto-Run started');
+    await notifyActiveTabAutoRunTick(sender);
+
+    return { ok: true, state: nextState };
+  };
+
+  const next = autoRunUpdateChain.then(runStart, runStart);
+  autoRunUpdateChain = next.catch(() => {});
+  return next;
+}
+
+/**
+ * Stop Auto-Run (`active: false`, `phase: "stopped"`, `nextActionAt: 0`) and log to `qaLogs`.
+ *
+ * @param {string} [reason]
+ * @returns {Promise<{ ok: true, state: Record<string, any> }>}
+ */
+export function handleStopAutoRun(reason = '') {
+  const runStop = async () => {
+    const now = Date.now();
+    const stored = (await chrome.storage.local.get([AUTORUN_STATE_STORAGE_KEY])) || {};
+    const prev = normalizeAutoRunState(stored[AUTORUN_STATE_STORAGE_KEY], now);
+    const reasonText = typeof reason === 'string' ? reason.trim() : '';
+
+    const nextState = {
+      ...prev,
+      active: false,
+      updatedAt: now,
+      phase: 'stopped',
+      statusText: reasonText || 'Stopped',
+      nextActionAt: 0,
+      requestTimestamps: pruneRequestTimestamps(prev.requestTimestamps, now, AUTORUN_RPM_KEEP_MS),
+    };
+
+    await chrome.storage.local.set({ [AUTORUN_STATE_STORAGE_KEY]: nextState });
+    await appendLog('info', reasonText ? `Auto-Run stopped: ${reasonText}` : 'Auto-Run stopped');
+
+    return { ok: true, state: nextState };
+  };
+
+  const next = autoRunUpdateChain.then(runStop, runStop);
+  autoRunUpdateChain = next.catch(() => {});
+  return next;
+}
+
+/**
+ * Sliding-window RPM rate limiter backed by `qaAutoRun.requestTimestamps` and
+ * `qaAutoRunSettings.maxPerMin`.
+ *
+ * @returns {Promise<{ ok: true, allowed: boolean, waitMs: number }>}
+ */
+export function handleCheckAndRecordRpm() {
+  const runCheck = async () => {
+    const now = Date.now();
+    const stored =
+      (await chrome.storage.local.get([AUTORUN_STATE_STORAGE_KEY, AUTORUN_SETTINGS_STORAGE_KEY])) ||
+      {};
+    const settings = normalizeAutoRunSettings(stored[AUTORUN_SETTINGS_STORAGE_KEY]);
+    const currentState = normalizeAutoRunState(stored[AUTORUN_STATE_STORAGE_KEY], now);
+    const timestamps = pruneRequestTimestamps(
+      currentState.requestTimestamps,
+      now,
+      AUTORUN_RPM_WINDOW_MS
+    );
+
+    if (timestamps.length >= settings.maxPerMin) {
+      const waitMs = Math.max(1000, timestamps[0] + 61000 - now);
+      return { ok: true, allowed: false, waitMs };
+    }
+
+    timestamps.push(now);
+    const nextState = {
+      ...currentState,
+      requestTimestamps: timestamps,
+      updatedAt: now,
+    };
+
+    await chrome.storage.local.set({ [AUTORUN_STATE_STORAGE_KEY]: nextState });
+    return { ok: true, allowed: true, waitMs: 0 };
+  };
+
+  const next = autoRunUpdateChain.then(runCheck, runCheck);
+  autoRunUpdateChain = next.catch(() => {});
+  return next;
+}
+
+// ---------------------------------------------------------------------------
 // Runtime Message Router
 // ---------------------------------------------------------------------------
 
-function dispatchRuntimeMessage(message) {
+function dispatchRuntimeMessage(message, sender) {
   switch (message.type) {
     case 'RUN_ANALYSIS':
-      return handleRunAnalysis(message.payload);
+      return handleRunAnalysis(message.payload, { tabUrl: sender?.tab?.url || '' });
     case 'SET_ACTIVE_PROFILE':
       return handleSetActiveProfile(message.profileId);
     case 'NEXT_ACTIVE_PROFILE':
@@ -2099,18 +2758,24 @@ function dispatchRuntimeMessage(message) {
       return handleResetProfileStatuses();
     case 'CLEAR_LOGS':
       return handleClearLogs();
+    case 'START_AUTORUN':
+      return handleStartAutoRun(sender);
+    case 'STOP_AUTORUN':
+      return handleStopAutoRun(message.reason);
+    case 'CHECK_AND_RECORD_RPM':
+      return handleCheckAndRecordRpm();
     default:
       return null;
   }
 }
 
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || typeof message.type !== 'string') {
       return false;
     }
 
-    const promise = dispatchRuntimeMessage(message);
+    const promise = dispatchRuntimeMessage(message, sender);
     if (!promise) {
       return false;
     }

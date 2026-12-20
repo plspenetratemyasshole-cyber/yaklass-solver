@@ -935,6 +935,38 @@ async function postJsonRequest(endpoint, headers, requestBody, providerName) {
 }
 
 /**
+ * Build a concise text marker placed immediately before each attached image part
+ * so multimodal models map every graph/diagram accurately to its label and option context.
+ * E.g. `Image image_0 (Inside radio option #1 (field_0)):`
+ *
+ * @param {{ label?: string, nearbyContext?: string, alt?: string }} img
+ * @param {number} index
+ * @returns {string}
+ */
+function formatImageMarkerText(img, index) {
+  const rawLabel =
+    img && typeof img.label === 'string' && img.label.trim()
+      ? img.label.trim()
+      : `image_${index}`;
+  const nearbyContext =
+    img && typeof img.nearbyContext === 'string' ? img.nearbyContext.trim() : '';
+  const alt = img && typeof img.alt === 'string' ? img.alt.trim() : '';
+
+  const isSimpleLabel = !/^(?:image|media)\b/i.test(rawLabel) && !rawLabel.endsWith(':');
+  const base = isSimpleLabel ? `Image ${rawLabel}` : rawLabel.replace(/:+$/, '');
+
+  const meta = [];
+  if (nearbyContext) {
+    meta.push(nearbyContext);
+  }
+  if (alt && !nearbyContext.includes(alt)) {
+    meta.push(`alt: "${alt}"`);
+  }
+
+  return meta.length > 0 ? `${base} (${meta.join('; ')}):` : `${base}:`;
+}
+
+/**
  * Invoke a Google Gemini model via `generateContent`.
  */
 async function callGeminiAdapter({
@@ -956,17 +988,17 @@ async function callGeminiAdapter({
 
   const buildRequestBody = (includeThinking) => {
     const userParts = [{ text: String(userPromptText || '') }];
+    let imgIdx = 0;
     for (const img of images) {
       if (!img || !img.base64 || !img.mimeType) continue;
-      if (img.label) {
-        userParts.push({ text: String(img.label) });
-      }
+      userParts.push({ text: formatImageMarkerText(img, imgIdx) });
       userParts.push({
         inlineData: {
           mimeType: img.mimeType,
           data: img.base64,
         },
       });
+      imgIdx++;
     }
 
     const generationConfig = {
@@ -1174,10 +1206,9 @@ async function callOpenAiAdapter({
   const validImages = images.filter((img) => img && img.base64 && img.mimeType);
   if (validImages.length > 0) {
     userContent = [{ type: 'text', text: String(userPromptText || '') }];
-    for (const img of validImages) {
-      if (img.label) {
-        userContent.push({ type: 'text', text: String(img.label) });
-      }
+    for (let imgIdx = 0; imgIdx < validImages.length; imgIdx++) {
+      const img = validImages[imgIdx];
+      userContent.push({ type: 'text', text: formatImageMarkerText(img, imgIdx) });
       userContent.push({
         type: 'image_url',
         image_url: {
@@ -1420,7 +1451,7 @@ async function callOpenAiAdapter({
  *   },
  *   systemInstruction?: string,
  *   userPromptText: string,
- *   images?: Array<{ label?: string, mimeType: string, base64: string }>,
+ *   images?: Array<{ label?: string, nearbyContext?: string, alt?: string, mimeType: string, base64: string }>,
  *   responseSchema?: Record<string, unknown>,
  * }} params
  * @returns {Promise<

@@ -23,6 +23,44 @@
   const DEFAULT_POST_DROP_SETTLE_MS = 220;
   const DEFAULT_CHAR_DELAY_MS = 10;
   const DEFAULT_HIGHLIGHT_MS = 2200;
+  const DROPDOWN_OPEN_WAIT_MS = 120;
+  const DROPDOWN_SELECT_WAIT_MS = 80;
+
+  const CUSTOM_DROPDOWN_WRAPPER_SELECTOR =
+    '.ykl-select, .gxs-select, .custom-select, [data-custom-select], [data-qa-select-wrapper]';
+
+  const CUSTOM_DROPDOWN_TRIGGER_SELECTOR = [
+    '.ykl-select__field',
+    '.ykl-select__current',
+    '.ykl-select__trigger',
+    '.ykl-select__button',
+    '.gxs-select__field',
+    '.custom-select__trigger',
+    '.select-trigger',
+    '[role="combobox"]',
+    '[aria-haspopup="listbox"]',
+  ].join(', ');
+
+  const CUSTOM_DROPDOWN_LIST_SELECTOR = [
+    '.ykl-select__list',
+    '.ykl-select__options',
+    '.ykl-select__dropdown',
+    '.gxs-select__list',
+    '.custom-select__list',
+    '[role="listbox"]',
+    '.dropdown-menu',
+    '.select-dropdown',
+  ].join(', ');
+
+  const CUSTOM_DROPDOWN_OPTION_SELECTOR = [
+    '.ykl-select__option',
+    '.ykl-select__item',
+    '.gxs-select__option',
+    '.custom-select__option',
+    '[role="option"]',
+    'li[data-value]',
+    '.dropdown-item',
+  ].join(', ');
 
   const SUCCESS_BORDER = '2px solid #22c55e';
   const FAILURE_OUTLINE = '2px solid #f59e0b';
@@ -107,7 +145,10 @@
       el.tagName === 'TEXTAREA' ||
       (el.tagName === 'INPUT' && (el.getAttribute('type') || 'text').toLowerCase() !== 'hidden') ||
       isContentEditableElement(el) ||
-      safeMatches(el, '[role="radio"], [role="checkbox"], [role="option"], [role="switch"], [aria-pressed], .gxs-answer-button, .clickable-choice, [data-qa-clickable]')
+      safeMatches(
+        el,
+        '.ykl-select, .gxs-select, .custom-select, [role="combobox"], [role="radio"], [role="checkbox"], [role="option"], [role="switch"], [aria-pressed], .gxs-answer-button, .clickable-choice, [data-qa-clickable]'
+      )
     );
   }
 
@@ -150,6 +191,99 @@
       .replace(/[\u200B-\u200D\uFEFF]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
+  }
+
+  function decodeNodeTextWithNormalizer(node) {
+    if (!node) return '';
+    const norm = window.__YK_QA__ && window.__YK_QA__.normalizer;
+    const decodeTextNode = (tn) => {
+      if (norm && typeof norm.getNormalizedTextForNode === 'function') {
+        try {
+          const decoded = norm.getNormalizedTextForNode(tn);
+          if (typeof decoded === 'string') return decoded;
+        } catch {
+          // Fall back to raw nodeValue
+        }
+      }
+      return tn.nodeValue || '';
+    };
+
+    if (node.nodeType === Node.TEXT_NODE) {
+      return decodeTextNode(node);
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      return '';
+    }
+
+    const parts = [];
+    const stack = [node];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.nodeType === Node.TEXT_NODE) {
+        parts.push(decodeTextNode(cur));
+        continue;
+      }
+      if (cur.nodeType !== Node.ELEMENT_NODE) continue;
+      if (IGNORED_TAG_NAMES.has(cur.tagName)) continue;
+      if (cur.tagName === 'BR') {
+        parts.push(' ');
+        continue;
+      }
+      if (cur !== node && (cur.hidden || (cur.style && cur.style.display === 'none'))) {
+        continue;
+      }
+      const children = cur.childNodes;
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
+      }
+    }
+    return parts.join('');
+  }
+
+  /**
+   * Normalize option text from either a DOM node (decoding via `window.__YK_QA__.normalizer`
+   * so it works even when visual normalization is OFF) or a plain string.
+   * Replaces `\u00A0`, strips zero-width chars, collapses whitespace, trims, and optionally
+   * folds `ё`/`е` ONLY when `opts.foldYo` is true (last-resort fallback).
+   */
+  function normalizeOptionText(input, opts = {}) {
+    const raw =
+      input && typeof input === 'object' && typeof input.nodeType === 'number'
+        ? decodeNodeTextWithNormalizer(input)
+        : String(input ?? '');
+
+    let cleaned = raw
+      .replace(/\u00A0/g, ' ')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (opts && opts.foldYo) {
+      cleaned = cleaned.replace(/ё/g, 'е').replace(/Ё/g, 'Е');
+    }
+    return cleaned;
+  }
+
+  function summarizeElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return 'none';
+    const tag = el.tagName.toLowerCase();
+    const idPart = el.id ? `#${el.id}` : '';
+    const classes =
+      typeof el.className === 'string'
+        ? el.className
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean)
+            .slice(0, 3)
+            .map((c) => `.${c}`)
+            .join('')
+        : '';
+    const nameAttr = el.getAttribute('name');
+    const namePart = nameAttr ? `[name="${nameAttr}"]` : '';
+    const roleAttr = el.getAttribute('role');
+    const rolePart = roleAttr ? `[role="${roleAttr}"]` : '';
+    return `${tag}${idPart}${classes}${namePart}${rolePart}`;
   }
 
   function isElementHiddenOrZeroSize(el) {
@@ -415,11 +549,11 @@
   function getVisualHighlightTarget(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return el;
 
-    // For YaKlass `.ykl-select`, highlight the visible wrapper if the native <select> is hidden
+    // For custom dropdown wrappers around a hidden native <select>, highlight the visible wrapper
     if (el.tagName === 'SELECT') {
-      const yklWrapper = safeClosest(el, '.ykl-select');
-      if (yklWrapper && isElementHiddenOrZeroSize(el)) {
-        return yklWrapper;
+      const wrapper = safeClosest(el, CUSTOM_DROPDOWN_WRAPPER_SELECTOR);
+      if (wrapper && isElementHiddenOrZeroSize(el)) {
+        return wrapper;
       }
     }
 
@@ -960,101 +1094,340 @@
     return { ok: true };
   }
 
+  function isCustomDropdownElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.tagName === 'SELECT') return false;
+    if (el.hasAttribute('data-qa-select-wrapper')) return true;
+    if (safeMatches(el, CUSTOM_DROPDOWN_WRAPPER_SELECTOR)) return true;
+
+    const fieldId = el.getAttribute('data-qa-field-id');
+    const selectMap = window.__YK_QA__ && window.__YK_QA__.selectFieldMap;
+    if (fieldId && selectMap && selectMap[fieldId] && selectMap[fieldId].isCustom) {
+      return true;
+    }
+
+    if ((el.getAttribute('role') || '').toLowerCase() === 'combobox') {
+      if (el.tagName === 'INPUT') {
+        const type = (el.getAttribute('type') || 'text').toLowerCase();
+        if (type !== 'hidden') {
+          return Boolean(findLinkedListbox(el));
+        }
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  function findLinkedListbox(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return null;
+    const sources = [el];
+    const inner = safeQuerySelector(el, '[aria-controls], [aria-owns]');
+    if (inner && inner !== el) sources.push(inner);
+
+    for (const src of sources) {
+      const ids = `${src.getAttribute('aria-controls') || ''} ${src.getAttribute('aria-owns') || ''}`
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      for (const id of ids) {
+        const target = document.getElementById(id);
+        if (
+          target &&
+          (safeMatches(target, CUSTOM_DROPDOWN_LIST_SELECTOR) ||
+            Boolean(safeQuerySelector(target, CUSTOM_DROPDOWN_OPTION_SELECTOR)))
+        ) {
+          return target;
+        }
+      }
+    }
+    return safeQuerySelector(el, CUSTOM_DROPDOWN_LIST_SELECTOR);
+  }
+
+  function isElementVisiblyDisplayed(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE || !el.isConnected) return false;
+    let cur = el;
+    while (cur && cur.nodeType === Node.ELEMENT_NODE) {
+      if (cur.hidden) return false;
+      const cs = safeGetComputedStyle(cur);
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  function formatOptionSummary(opt) {
+    const text = opt.text || '';
+    const val = opt.value || '';
+    if (text && val && val !== text) return `"${text}" (value="${val}")`;
+    if (text) return `"${text}"`;
+    if (val) return `(value="${val}")`;
+    return '""';
+  }
+
+  function extractAnswerCandidates(answer) {
+    const raw = [];
+    if (answer && answer.value !== undefined && answer.value !== null) {
+      raw.push(String(answer.value));
+    }
+    if (answer && answer.optionText !== undefined && answer.optionText !== null) {
+      const s = String(answer.optionText);
+      if (!raw.includes(s)) raw.push(s);
+    }
+    if (answer && answer.index !== undefined && answer.index !== null) {
+      const s = String(answer.index);
+      if (!raw.includes(s)) raw.push(s);
+    }
+    return raw;
+  }
+
   /**
-   * Match an `<option>` inside `<select>` by:
-   * 1. exact `value`
-   * 2. exact trimmed text
-   * 3. case-insensitive trimmed text
-   * (with case-insensitive `value` as a final safety fallback)
+   * Match an LLM answer against normalized dropdown option records in strict priority order:
+   * 1. Exact `value` match (`value` / `data-value` / `data-id`)
+   * 2. Exact normalized text match
+   * 3. Case-insensitive normalized text match
+   * 4. Numeric 0-based or 1-based option index (only if clearly an index and no option text equals that number)
+   * 5. Unique substring match (only if exactly one option contains or is contained by the answer)
+   * 6. Last-resort fallback: case-insensitive value, then `ё`/`е`-folded exact & unique substring match
+   *
+   * @param {Array<{ index: number, value: string, dataValue?: string, dataId?: string, text: string, disabled?: boolean }>} optionRecords
+   * @param {string[]} candidates
    */
-  function findMatchingSelectOption(options, candidates) {
-    const validCandidates = candidates
+  function findMatchingDropdownOption(optionRecords, candidates) {
+    const validCandidates = (candidates || [])
       .filter((c) => c !== undefined && c !== null)
       .map((c) => String(c));
 
     if (validCandidates.length === 0) return null;
 
-    // 1. Exact value match
+    const enabled = optionRecords.filter((opt) => !opt.disabled);
+    if (enabled.length === 0) return null;
+
+    // 1. Exact value match (`value` / `data-value` / `data-id`)
     for (const cand of validCandidates) {
-      const exactVal = options.find((opt) => !opt.disabled && opt.value === cand);
+      const exactVal = enabled.find((opt) => {
+        if (opt.value !== '' && opt.value === cand) return true;
+        if (opt.dataValue && opt.dataValue === cand) return true;
+        if (opt.dataId && opt.dataId === cand) return true;
+        if (cand === '' && opt.value === '' && opt.text === '') return true;
+        return false;
+      });
       if (exactVal) return exactVal;
     }
 
-    // 2. Exact trimmed text match
+    // 2. Exact normalized text match
     for (const cand of validCandidates) {
-      const trimmedCand = normalizeText(cand);
-      const exactText = options.find((opt) => !opt.disabled && normalizeText(opt.textContent) === trimmedCand);
+      const normCand = normalizeOptionText(cand);
+      const exactText = enabled.find((opt) => opt.text === normCand);
       if (exactText) return exactText;
     }
 
-    // 3. Case-insensitive trimmed text match
+    // 3. Case-insensitive normalized text match
     for (const cand of validCandidates) {
-      const lowerCand = normalizeText(cand).toLowerCase();
-      const ciText = options.find(
-        (opt) => !opt.disabled && normalizeText(opt.textContent).toLowerCase() === lowerCand
-      );
+      const lowerCand = normalizeOptionText(cand).toLowerCase();
+      if (!lowerCand) continue;
+      const ciText = enabled.find((opt) => opt.text.toLowerCase() === lowerCand);
       if (ciText) return ciText;
     }
 
-    // 4. Case-insensitive value fallback
+    // 4. Numeric 0-based or 1-based option index (only if clearly an index and no option text equals that number)
+    const selectable = enabled.filter((o) => o.value !== '' || o.text !== '');
+    const indexPool = selectable.length > 0 ? selectable : enabled;
+    for (const cand of validCandidates) {
+      const normCand = normalizeOptionText(cand);
+      if (!/^\d+$/.test(normCand)) continue;
+      const anyTextEqualsNum = enabled.some((opt) => opt.text === normCand);
+      if (anyTextEqualsNum) continue;
+
+      const num = Number(normCand);
+      if (!Number.isInteger(num) || num < 0) continue;
+
+      if (num < indexPool.length) {
+        return indexPool[num];
+      }
+      if (num === indexPool.length && num >= 1) {
+        return indexPool[num - 1];
+      }
+    }
+
+    // 5. Unique substring match (only if exactly one option contains or is contained by the answer)
+    for (const cand of validCandidates) {
+      const lowerCand = normalizeOptionText(cand).toLowerCase();
+      if (!lowerCand) continue;
+      const subMatches = enabled.filter((opt) => {
+        const optLower = opt.text.toLowerCase();
+        if (!optLower) return false;
+        return optLower.includes(lowerCand) || lowerCand.includes(optLower);
+      });
+      if (subMatches.length === 1) {
+        return subMatches[0];
+      }
+    }
+
+    // 6a. Case-insensitive value fallback
     for (const cand of validCandidates) {
       const lowerVal = cand.trim().toLowerCase();
-      const ciVal = options.find((opt) => !opt.disabled && opt.value.trim().toLowerCase() === lowerVal);
+      if (!lowerVal) continue;
+      const ciVal = enabled.find(
+        (opt) =>
+          (opt.value && opt.value.trim().toLowerCase() === lowerVal) ||
+          (opt.dataValue && opt.dataValue.trim().toLowerCase() === lowerVal) ||
+          (opt.dataId && opt.dataId.trim().toLowerCase() === lowerVal)
+      );
       if (ciVal) return ciVal;
+    }
+
+    // 6b. Last-resort fallback: `ё`/`е`-folded exact & unique substring match
+    for (const cand of validCandidates) {
+      const foldedCand = normalizeOptionText(cand, { foldYo: true }).toLowerCase();
+      if (!foldedCand) continue;
+      const foldedExact = enabled.find(
+        (opt) => normalizeOptionText(opt.text, { foldYo: true }).toLowerCase() === foldedCand
+      );
+      if (foldedExact) return foldedExact;
+
+      const foldedSub = enabled.filter((opt) => {
+        const optFolded = normalizeOptionText(opt.text, { foldYo: true }).toLowerCase();
+        if (!optFolded) return false;
+        return optFolded.includes(foldedCand) || foldedCand.includes(optFolded);
+      });
+      if (foldedSub.length === 1) {
+        return foldedSub[0];
+      }
     }
 
     return null;
   }
 
+  function buildNativeOptionRecords(selectEl) {
+    const optionEls = Array.from(selectEl.options || selectEl.querySelectorAll('option'));
+    return optionEls.map((opt, idx) => ({
+      index: idx,
+      value: opt.value ?? '',
+      dataValue: opt.getAttribute('data-value') || '',
+      dataId: opt.getAttribute('data-id') || '',
+      text: normalizeOptionText(opt),
+      disabled: Boolean(opt.disabled),
+      nativeOption: opt,
+      el: opt,
+    }));
+  }
+
+  function findDropdownTrigger(wrapperEl) {
+    if (!wrapperEl) return null;
+    const candidates = [
+      ...safeQuerySelectorAll(wrapperEl, CUSTOM_DROPDOWN_TRIGGER_SELECTOR),
+      ...safeQuerySelectorAll(wrapperEl, 'button'),
+    ];
+    const seen = new Set();
+    const unique = [];
+    for (const c of candidates) {
+      if (c && !seen.has(c) && !safeMatches(c, CUSTOM_DROPDOWN_OPTION_SELECTOR)) {
+        seen.add(c);
+        unique.push(c);
+      }
+    }
+    const visible = unique.find((el) => isElementVisiblyDisplayed(el) && !isElementHiddenOrZeroSize(el));
+    if (visible) return visible;
+    if (unique.length > 0) return unique[0];
+    return wrapperEl;
+  }
+
+  function collectLiveCustomOptionElements(wrapperEl, triggerEl, linkedListbox) {
+    const collectOptionsFrom = (root, requireVisible) => {
+      if (!root || typeof root.querySelectorAll !== 'function') return [];
+      const nodes = safeQuerySelectorAll(root, CUSTOM_DROPDOWN_OPTION_SELECTOR);
+      const out = [];
+      const seen = new Set();
+      for (const node of nodes) {
+        if (node === wrapperEl || node === triggerEl || seen.has(node)) continue;
+        if (isIgnoredTargetElement(node)) continue;
+        if (safeQuerySelector(node, CUSTOM_DROPDOWN_OPTION_SELECTOR)) continue;
+        if (requireVisible && !isElementVisiblyDisplayed(node)) continue;
+        seen.add(node);
+        out.push(node);
+      }
+      return out;
+    };
+
+    // 1. Visible options inside wrapper
+    const visibleInWrapper = collectOptionsFrom(wrapperEl, true);
+    if (visibleInWrapper.length > 0) return visibleInWrapper;
+
+    // 2. Visible options inside linked listbox (aria-controls / aria-owns)
+    const activeListbox = linkedListbox || findLinkedListbox(wrapperEl) || findLinkedListbox(triggerEl);
+    if (activeListbox) {
+      const visibleInLinked = collectOptionsFrom(activeListbox, true);
+      if (visibleInLinked.length > 0) return visibleInLinked;
+    }
+
+    // 3. Visible options inside an open floating portal mounted in document.body
+    const portalLists = safeQuerySelectorAll(document.body || document, CUSTOM_DROPDOWN_LIST_SELECTOR);
+    for (const listEl of portalLists) {
+      if (isIgnoredTargetElement(listEl)) continue;
+      if (wrapperEl.contains(listEl)) continue;
+      if (!isElementVisiblyDisplayed(listEl)) continue;
+      const portalOpts = collectOptionsFrom(listEl, true);
+      if (portalOpts.length > 0) return portalOpts;
+    }
+
+    // 4. Fallback: all option elements inside wrapper / linked listbox (even if layout engine reports hidden)
+    const allInWrapper = collectOptionsFrom(wrapperEl, false);
+    if (allInWrapper.length > 0) return allInWrapper;
+    if (activeListbox) {
+      const allInLinked = collectOptionsFrom(activeListbox, false);
+      if (allInLinked.length > 0) return allInLinked;
+    }
+
+    return [];
+  }
+
+  function buildCustomOptionRecords(optionEls) {
+    return optionEls.map((optEl, idx) => ({
+      index: idx,
+      value:
+        optEl.getAttribute('data-value') ??
+        optEl.getAttribute('data-id') ??
+        optEl.getAttribute('value') ??
+        '',
+      dataValue: optEl.getAttribute('data-value') || '',
+      dataId: optEl.getAttribute('data-id') || '',
+      text: normalizeOptionText(optEl),
+      disabled:
+        Boolean(optEl.disabled) ||
+        optEl.getAttribute('aria-disabled') === 'true' ||
+        safeMatches(optEl, '.disabled, .is-disabled'),
+      el: optEl,
+      nativeOption: null,
+    }));
+  }
+
+  function buildDropdownFailure(baseReason, wantedAnswer, availableOptions, el) {
+    const elementSummary = summarizeElement(el);
+    const availText =
+      availableOptions.length > 0 ? availableOptions.slice(0, 12).join(', ') : '(none)';
+    const fullReason = `${baseReason} | wanted: "${wantedAnswer}" | available: [${availText}] | element: ${elementSummary}`;
+    return {
+      ok: false,
+      reason: fullReason,
+      wantedAnswer,
+      availableOptions,
+      elementSummary,
+    };
+  }
+
   /**
-   * Handler 3: `<select>` dropdowns (native & YaKlass `.ykl-select`).
+   * Execution Strategy B — Native `<select>`.
+   * Uses the native HTMLSelectElement value setter, sets `selected` & `selectedIndex`,
+   * and dispatches bubbling `focus`, `input`, `change`, and `blur` events.
    */
-  async function fillSelectElement(selectEl, answer, opts) {
-    if (isExplicitlyDisabled(selectEl)) {
-      return { ok: false, reason: 'Select element is disabled' };
-    }
-
-    const options = Array.from(selectEl.options || selectEl.querySelectorAll('option'));
-    if (options.length === 0) {
-      return { ok: false, reason: 'Select element has no options' };
-    }
-
-    await scrollIntoViewGently(selectEl, opts.stepDelayMs);
-
-    // Handle multi-select when an array of values is supplied
-    if (selectEl.multiple && Array.isArray(answer.value)) {
-      const matched = [];
-      for (const item of answer.value) {
-        const opt = findMatchingSelectOption(options, [item]);
-        if (!opt) {
-          return { ok: false, reason: `No matching option found for "${item}"` };
-        }
-        matched.push(opt);
-      }
-
-      triggerFocus(selectEl);
-      const matchedSet = new Set(matched);
-      for (const opt of options) {
-        opt.selected = matchedSet.has(opt);
-      }
-      dispatchInputEvent(selectEl, 'insertReplacementText', answer.value.join(','));
-      dispatchChangeEvent(selectEl);
-      triggerBlur(selectEl);
-      return { ok: true };
-    }
-
-    const candidates = [];
-    if (answer.value !== undefined && answer.value !== null) candidates.push(answer.value);
-    if (answer.optionText !== undefined && answer.optionText !== null) candidates.push(answer.optionText);
-
-    const matchedOption = findMatchingSelectOption(options, candidates);
-    if (!matchedOption) {
-      const attempted = candidates.map((c) => `"${c}"`).join(' / ') || '(empty)';
-      return { ok: false, reason: `No matching <option> found for ${attempted}` };
-    }
-
-    const matchedIndex = options.indexOf(matchedOption);
+  function applyNativeSelectStrategy(selectEl, matchedRecord, optionRecords) {
+    const matchedOption = matchedRecord.nativeOption;
+    const matchedIndex = matchedRecord.index;
     const prevValue = selectEl.value;
+
     triggerFocus(selectEl);
     setNativeSelectValue(selectEl, matchedOption.value);
     matchedOption.selected = true;
@@ -1068,11 +1441,263 @@
     dispatchChangeEvent(selectEl);
     triggerBlur(selectEl);
 
-    if (selectEl.selectedIndex !== matchedIndex && selectEl.value !== matchedOption.value) {
+    const verified =
+      selectEl.selectedIndex === matchedIndex || selectEl.value === matchedOption.value;
+    if (!verified) {
       return {
         ok: false,
         reason: `Select value verification failed: expected "${matchedOption.value}", got "${selectEl.value}"`,
       };
+    }
+
+    return { ok: true };
+  }
+
+  function doesTriggerTextMatchOption(triggerText, targetText) {
+    if (!triggerText || !targetText) return false;
+    const tLow = triggerText.toLowerCase();
+    const gLow = targetText.toLowerCase();
+    if (tLow === gLow || tLow.includes(gLow)) return true;
+
+    const tFold = normalizeOptionText(triggerText, { foldYo: true }).toLowerCase();
+    const gFold = normalizeOptionText(targetText, { foldYo: true }).toLowerCase();
+    return tFold === gFold || tFold.includes(gFold);
+  }
+
+  /**
+   * Execution Strategy A — Custom Dropdown / Wrapped `<select>` (`.ykl-select`, `[role="combobox"]`, etc.).
+   */
+  async function applyCustomDropdownStrategy(wrapperEl, selectEl, hiddenInputEl, linkedListbox, answer, opts) {
+    const candidates = extractAnswerCandidates(answer);
+    const wantedAnswer = candidates.join(' / ') || '(empty)';
+    const triggerEl = findDropdownTrigger(wrapperEl);
+
+    const beforeSelectVal = selectEl ? selectEl.value : null;
+    const beforeHiddenVal = hiddenInputEl ? hiddenInputEl.value : null;
+
+    // 1. Scroll trigger into view and open with full pointer/mouse sequence
+    try {
+      if (triggerEl && typeof triggerEl.scrollIntoView === 'function') {
+        triggerEl.scrollIntoView({ block: 'center', inline: 'nearest' });
+      }
+    } catch {
+      // Ignore in environments without scrollIntoView
+    }
+
+    if (triggerEl) {
+      simulatePointerClick(triggerEl);
+    }
+
+    // 2. Wait 120ms for dropdown menu (inline or floating portal) to render/open
+    await sleep(DROPDOWN_OPEN_WAIT_MS);
+
+    // 3. Re-query visible option elements inside wrapper OR open floating portal
+    const liveOptionEls = collectLiveCustomOptionElements(wrapperEl, triggerEl, linkedListbox);
+    const customRecords = buildCustomOptionRecords(liveOptionEls);
+    const nativeRecords = selectEl ? buildNativeOptionRecords(selectEl) : [];
+
+    const matchedCustom =
+      customRecords.length > 0 ? findMatchingDropdownOption(customRecords, candidates) : null;
+    let matchedNative =
+      nativeRecords.length > 0 ? findMatchingDropdownOption(nativeRecords, candidates) : null;
+
+    // If custom option matched (e.g. via decoded custom-font text) but native <select> didn't match directly,
+    // link to the corresponding native <option> by value/text/index so we can sync Strategy B if needed.
+    if (matchedCustom && !matchedNative && nativeRecords.length > 0) {
+      const bridgeCandidates = [];
+      if (matchedCustom.value) bridgeCandidates.push(matchedCustom.value);
+      if (matchedCustom.text) bridgeCandidates.push(matchedCustom.text);
+      matchedNative = findMatchingDropdownOption(nativeRecords, bridgeCandidates);
+      if (!matchedNative && customRecords.length === nativeRecords.length) {
+        matchedNative = nativeRecords[matchedCustom.index] || null;
+      }
+    }
+
+    const availableOptions = (customRecords.length > 0 ? customRecords : nativeRecords)
+      .filter((o) => o.value !== '' || o.text !== '')
+      .map(formatOptionSummary);
+
+    if (!matchedCustom && !matchedNative) {
+      // Close dropdown if we opened it by clicking trigger again or blurring
+      if (triggerEl) triggerBlur(triggerEl);
+      return buildDropdownFailure('No matching dropdown option found', wantedAnswer, availableOptions, wrapperEl);
+    }
+
+    // 4. Click the matched custom UI option element with full pointer/mouse sequence
+    if (matchedCustom && matchedCustom.el) {
+      try {
+        if (typeof matchedCustom.el.scrollIntoView === 'function') {
+          matchedCustom.el.scrollIntoView({ block: 'nearest' });
+        }
+      } catch {
+        // Ignore
+      }
+      simulatePointerClick(matchedCustom.el);
+      await sleep(DROPDOWN_SELECT_WAIT_MS);
+    }
+
+    // 5. If an underlying <select> exists and its value didn't update after UI click, sync via Strategy B
+    let nativeSyncOk = false;
+    if (selectEl && matchedNative) {
+      const alreadySynced =
+        selectEl.value === matchedNative.value &&
+        selectEl.selectedIndex === matchedNative.index;
+      if (alreadySynced) {
+        nativeSyncOk = true;
+      } else {
+        const nativeRes = applyNativeSelectStrategy(selectEl, matchedNative, nativeRecords);
+        nativeSyncOk = Boolean(nativeRes && nativeRes.ok);
+      }
+    }
+
+    // 6. Verification: check <select>.value, <input type="hidden">.value, or visible trigger text
+    const expectedText = (matchedCustom && matchedCustom.text) || (matchedNative && matchedNative.text) || '';
+    const expectedValue =
+      (matchedNative && matchedNative.value) ||
+      (matchedCustom && matchedCustom.value) ||
+      '';
+
+    const selectStuck = Boolean(
+      selectEl &&
+        matchedNative &&
+        (selectEl.value === matchedNative.value ||
+          selectEl.selectedIndex === matchedNative.index ||
+          (beforeSelectVal !== null && selectEl.value !== beforeSelectVal))
+    );
+    const hiddenStuck = Boolean(
+      hiddenInputEl &&
+        ((expectedValue !== '' && hiddenInputEl.value === expectedValue) ||
+          (beforeHiddenVal !== null &&
+            hiddenInputEl.value !== beforeHiddenVal &&
+            hiddenInputEl.value !== ''))
+    );
+    const afterTriggerText = triggerEl ? normalizeOptionText(triggerEl) : '';
+    const triggerStuck = Boolean(
+      expectedText && doesTriggerTextMatchOption(afterTriggerText, expectedText)
+    );
+
+    if (selectStuck || nativeSyncOk || hiddenStuck || triggerStuck) {
+      return { ok: true };
+    }
+
+    return buildDropdownFailure(
+      `Dropdown selection did not stick (trigger="${afterTriggerText}", select="${selectEl ? selectEl.value : 'n/a'}", hidden="${hiddenInputEl ? hiddenInputEl.value : 'n/a'}")`,
+      wantedAnswer,
+      availableOptions,
+      wrapperEl
+    );
+  }
+
+  /**
+   * Handler 3: Native `<select>` and custom dropdown widgets (`.ykl-select`, `[role="combobox"]`, etc.).
+   */
+  async function fillDropdownElement(el, answer, opts) {
+    if (isExplicitlyDisabled(el)) {
+      return buildDropdownFailure(
+        'Dropdown element is disabled',
+        extractAnswerCandidates(answer).join(' / ') || '(empty)',
+        [],
+        el
+      );
+    }
+
+    const fieldId = el.getAttribute('data-qa-field-id');
+    const selectMap = window.__YK_QA__ && window.__YK_QA__.selectFieldMap;
+    const mapped = fieldId && selectMap ? selectMap[fieldId] : null;
+
+    // Resolve wrapper, native <select>, <input type="hidden">, and linked listbox
+    let wrapperEl = null;
+    let selectEl = null;
+    let hiddenInputEl = null;
+    let linkedListbox = null;
+
+    if (el.tagName === 'SELECT') {
+      selectEl = el;
+      wrapperEl =
+        (mapped && mapped.wrapperEl && mapped.wrapperEl.isConnected ? mapped.wrapperEl : null) ||
+        safeClosest(el, CUSTOM_DROPDOWN_WRAPPER_SELECTOR);
+      hiddenInputEl =
+        (mapped && mapped.hiddenInputEl && mapped.hiddenInputEl.isConnected
+          ? mapped.hiddenInputEl
+          : null) || (wrapperEl ? safeQuerySelector(wrapperEl, 'input[type="hidden"]') : null);
+      linkedListbox =
+        (mapped && mapped.listboxEl && mapped.listboxEl.isConnected ? mapped.listboxEl : null) ||
+        (wrapperEl ? findLinkedListbox(wrapperEl) : null);
+    } else {
+      wrapperEl = el;
+      selectEl =
+        (mapped && mapped.selectEl && mapped.selectEl.isConnected ? mapped.selectEl : null) ||
+        safeQuerySelector(el, 'select');
+      hiddenInputEl =
+        (mapped && mapped.hiddenInputEl && mapped.hiddenInputEl.isConnected
+          ? mapped.hiddenInputEl
+          : null) || safeQuerySelector(el, 'input[type="hidden"]');
+      linkedListbox =
+        (mapped && mapped.listboxEl && mapped.listboxEl.isConnected ? mapped.listboxEl : null) ||
+        findLinkedListbox(el);
+    }
+
+    // Strategy A: Custom dropdown widget or wrapped <select>
+    if (wrapperEl) {
+      return applyCustomDropdownStrategy(
+        wrapperEl,
+        selectEl,
+        hiddenInputEl,
+        linkedListbox,
+        answer,
+        opts
+      );
+    }
+
+    // Strategy B: Pure native <select>
+    const optionRecords = buildNativeOptionRecords(selectEl);
+    const availableOptions = optionRecords
+      .filter((o) => o.value !== '' || o.text !== '')
+      .map(formatOptionSummary);
+    const candidates = extractAnswerCandidates(answer);
+    const wantedAnswer = candidates.join(' / ') || '(empty)';
+
+    if (optionRecords.length === 0) {
+      return buildDropdownFailure('Select element has no options', wantedAnswer, availableOptions, selectEl);
+    }
+
+    await scrollIntoViewGently(selectEl, opts.stepDelayMs);
+
+    // Handle multi-select when an array of values is supplied
+    if (selectEl.multiple && Array.isArray(answer.value)) {
+      const matched = [];
+      for (const item of answer.value) {
+        const rec = findMatchingDropdownOption(optionRecords, [String(item)]);
+        if (!rec || !rec.nativeOption) {
+          return buildDropdownFailure(
+            `No matching option found for "${item}"`,
+            String(item),
+            availableOptions,
+            selectEl
+          );
+        }
+        matched.push(rec.nativeOption);
+      }
+
+      triggerFocus(selectEl);
+      const matchedSet = new Set(matched);
+      for (const rec of optionRecords) {
+        rec.nativeOption.selected = matchedSet.has(rec.nativeOption);
+      }
+      dispatchInputEvent(selectEl, 'insertReplacementText', answer.value.join(','));
+      dispatchChangeEvent(selectEl);
+      triggerBlur(selectEl);
+      return { ok: true };
+    }
+
+    const matchedRecord = findMatchingDropdownOption(optionRecords, candidates);
+    if (!matchedRecord || !matchedRecord.nativeOption) {
+      return buildDropdownFailure('No matching <option> found', wantedAnswer, availableOptions, selectEl);
+    }
+
+    const res = applyNativeSelectStrategy(selectEl, matchedRecord, optionRecords);
+    if (!res.ok) {
+      return buildDropdownFailure(res.reason, wantedAnswer, availableOptions, selectEl);
     }
 
     return { ok: true };
@@ -1401,8 +2026,8 @@
       const inputType = tag === 'INPUT' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
       let outcome;
 
-      if (tag === 'SELECT') {
-        outcome = await fillSelectElement(el, answer, opts);
+      if (tag === 'SELECT' || isCustomDropdownElement(el)) {
+        outcome = await fillDropdownElement(el, answer, opts);
       } else if (tag === 'INPUT' && (inputType === 'radio' || inputType === 'checkbox')) {
         outcome = await fillRadioOrCheckbox(el, answer, opts);
       } else if (isContentEditableElement(el)) {
@@ -1414,12 +2039,22 @@
         outcome = await fillClickableWidget(el, answer, opts);
       }
 
-      return {
+      const resultEntry = {
         ok: Boolean(outcome && outcome.ok),
         fieldId,
         reason: outcome && outcome.reason ? outcome.reason : '',
         element: el,
       };
+      if (outcome && outcome.wantedAnswer !== undefined) {
+        resultEntry.wantedAnswer = outcome.wantedAnswer;
+      }
+      if (outcome && outcome.availableOptions !== undefined) {
+        resultEntry.availableOptions = outcome.availableOptions;
+      }
+      if (outcome && outcome.elementSummary !== undefined) {
+        resultEntry.elementSummary = outcome.elementSummary;
+      }
+      return resultEntry;
     } catch (err) {
       return {
         ok: false,
@@ -2371,10 +3006,14 @@
           highlightElement(outcome.element, 'success', opts.highlightDurationMs);
         }
       } else {
-        failedFields.push({
+        const failEntry = {
           fieldId: outcome.fieldId,
           reason: outcome.reason || 'Failed to populate field',
-        });
+        };
+        if (outcome.wantedAnswer !== undefined) failEntry.wantedAnswer = outcome.wantedAnswer;
+        if (outcome.availableOptions !== undefined) failEntry.availableOptions = outcome.availableOptions;
+        if (outcome.elementSummary !== undefined) failEntry.elementSummary = outcome.elementSummary;
+        failedFields.push(failEntry);
         if (outcome.element) {
           highlightElement(outcome.element, 'error', opts.highlightDurationMs);
         }

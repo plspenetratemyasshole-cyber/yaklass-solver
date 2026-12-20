@@ -44,6 +44,72 @@
       </button>
     </section>
 
+    <!-- Auto-Run Test (Autopilot) Section -->
+    <section class="card autorun-card" aria-labelledby="autoRunHeading">
+      <div class="section-header">
+        <div class="section-title-group">
+          <h2 id="autoRunHeading" class="section-title">Auto-Run Test (Autopilot)</h2>
+        </div>
+      </div>
+
+      <div class="autorun-controls-row">
+        <button id="autoRunToggleBtn" type="button" class="autorun-toggle-btn">
+          &#x25B6; Start Auto-Run
+        </button>
+        <span id="autoRunStatusBadge" class="autorun-status-badge idle" role="status" aria-live="polite" title="Idle">
+          Idle
+        </span>
+      </div>
+
+      <div class="autorun-grid">
+        <div class="compact-field">
+          <label for="autoRunMinSec">Min time (sec)</label>
+          <input
+            id="autoRunMinSec"
+            type="number"
+            min="3"
+            max="600"
+            step="1"
+            value="15"
+          />
+        </div>
+        <div class="compact-field">
+          <label for="autoRunMaxSec">Max time (sec)</label>
+          <input
+            id="autoRunMaxSec"
+            type="number"
+            min="3"
+            max="600"
+            step="1"
+            value="35"
+          />
+        </div>
+        <div class="compact-field">
+          <label for="autoRunMaxPerMin">Max tasks / min</label>
+          <input
+            id="autoRunMaxPerMin"
+            type="number"
+            min="1"
+            max="60"
+            step="1"
+            value="4"
+          />
+          <span class="autorun-hint">Gemini Free: 4–5/min</span>
+        </div>
+      </div>
+
+      <div class="autorun-checks">
+        <label class="autorun-check-label" for="autoRunStopOnFillError">
+          <input id="autoRunStopOnFillError" type="checkbox" checked />
+          <span>Stop if any field fails to fill</span>
+        </label>
+        <label class="autorun-check-label" for="autoRunAutoFinishTest">
+          <input id="autoRunAutoFinishTest" type="checkbox" />
+          <span>Auto-click &quot;Finish Test&quot; at the end</span>
+        </label>
+      </div>
+    </section>
+
     <!-- Providers Pool Section -->
     <section class="card" aria-labelledby="providersHeading">
       <div class="section-header">

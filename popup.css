@@ -801,6 +801,7 @@ label {
 
 input[type="text"],
 input[type="password"],
+input[type="number"],
 select {
   width: 100%;
   height: 29px;
@@ -916,6 +917,148 @@ input:disabled {
   justify-content: flex-end;
   gap: 6px;
   padding-top: 2px;
+}
+
+/* ---------- Auto-Run Test (Autopilot) ---------- */
+.autorun-card {
+  gap: 6px;
+}
+
+.autorun-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.autorun-toggle-btn {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--success);
+  border-radius: 7px;
+  background: var(--success);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+}
+
+.autorun-toggle-btn:hover:not(:disabled) {
+  background: #047857;
+  border-color: #047857;
+}
+
+.autorun-toggle-btn.is-running {
+  background: var(--danger);
+  border-color: var(--danger);
+}
+
+.autorun-toggle-btn.is-running:hover:not(:disabled) {
+  background: #b91c1c;
+  border-color: #b91c1c;
+}
+
+.autorun-toggle-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.autorun-toggle-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.autorun-status-badge {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.autorun-status-badge.running {
+  background: var(--success-soft);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+
+.autorun-status-badge.waiting {
+  background: var(--warning-soft);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.autorun-status-badge.finished {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.autorun-status-badge.stopped {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.autorun-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  align-items: start;
+}
+
+.autorun-grid input[type="number"] {
+  height: 27px;
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.autorun-hint {
+  font-size: 9px;
+  line-height: 1.2;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.autorun-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 1px;
+}
+
+.autorun-check-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.autorun-check-label input[type="checkbox"] {
+  margin: 0;
+  width: 13px;
+  height: 13px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+  cursor: pointer;
 }
 
 /* ---------- Compact Budget Tracker ---------- */

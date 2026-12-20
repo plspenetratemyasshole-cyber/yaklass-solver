@@ -25,6 +25,15 @@ const elements = {
   activeProviderLabel: document.getElementById('activeProviderLabel'),
   nextProviderBtn: document.getElementById('nextProviderBtn'),
 
+  // Auto-Run (Autopilot)
+  autoRunToggleBtn: document.getElementById('autoRunToggleBtn'),
+  autoRunStatusBadge: document.getElementById('autoRunStatusBadge'),
+  autoRunMinSec: document.getElementById('autoRunMinSec'),
+  autoRunMaxSec: document.getElementById('autoRunMaxSec'),
+  autoRunMaxPerMin: document.getElementById('autoRunMaxPerMin'),
+  autoRunStopOnFillError: document.getElementById('autoRunStopOnFillError'),
+  autoRunAutoFinishTest: document.getElementById('autoRunAutoFinishTest'),
+
   // Providers pool
   providersCountBadge: document.getElementById('providersCountBadge'),
   resetStatusesBtn: document.getElementById('resetStatusesBtn'),
@@ -82,11 +91,33 @@ const elements = {
   logsConsole: document.getElementById('logsConsole'),
 };
 
+const AUTORUN_SETTINGS_KEY = 'qaAutoRunSettings';
+const AUTORUN_STATE_KEY = 'qaAutoRun';
+const DEFAULT_AUTORUN_SETTINGS = Object.freeze({
+  minSec: 15,
+  maxSec: 35,
+  maxPerMin: 4,
+  stopOnFillError: true,
+  autoFinishTest: false,
+});
+const DEFAULT_AUTORUN_STATE = Object.freeze({
+  active: false,
+  startedAt: 0,
+  updatedAt: 0,
+  solvedCount: 0,
+  phase: 'idle',
+  statusText: '',
+  nextActionAt: 0,
+});
+
 let statusTimer = null;
 let cooldownTicker = null;
+let autoRunTicker = null;
 
 let profilesStore = { profiles: [], activeProfileId: '' };
 let currentBudget = { ...DEFAULT_BUDGET };
+let autoRunSettings = { ...DEFAULT_AUTORUN_SETTINGS };
+let autoRunState = { ...DEFAULT_AUTORUN_STATE };
 let fetchedModelsByProvider = {};
 let currentLogs = [];
 const expandedLogIds = new Set();
@@ -1030,6 +1061,218 @@ async function copyLogsToClipboard() {
 }
 
 // ---------------------------------------------------------------------------
+// Auto-Run (Autopilot) Controls & Live Countdown
+// ---------------------------------------------------------------------------
+
+function normalizeAutoRunSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+
+  const rawMin =
+    src.minSec !== undefined && src.minSec !== null && src.minSec !== '' && typeof src.minSec !== 'boolean'
+      ? Number(src.minSec)
+      : NaN;
+  const minSec = Number.isFinite(rawMin)
+    ? Math.min(600, Math.max(3, Math.round(rawMin)))
+    : DEFAULT_AUTORUN_SETTINGS.minSec;
+
+  const rawMax =
+    src.maxSec !== undefined && src.maxSec !== null && src.maxSec !== '' && typeof src.maxSec !== 'boolean'
+      ? Number(src.maxSec)
+      : NaN;
+  const clampedMax = Number.isFinite(rawMax)
+    ? Math.min(600, Math.max(3, Math.round(rawMax)))
+    : DEFAULT_AUTORUN_SETTINGS.maxSec;
+  const maxSec = Math.max(minSec, clampedMax);
+
+  const rawRpm =
+    src.maxPerMin !== undefined &&
+    src.maxPerMin !== null &&
+    src.maxPerMin !== '' &&
+    typeof src.maxPerMin !== 'boolean'
+      ? Number(src.maxPerMin)
+      : NaN;
+  const maxPerMin = Number.isFinite(rawRpm)
+    ? Math.min(60, Math.max(1, Math.floor(rawRpm)))
+    : DEFAULT_AUTORUN_SETTINGS.maxPerMin;
+
+  return {
+    minSec,
+    maxSec,
+    maxPerMin,
+    stopOnFillError:
+      typeof src.stopOnFillError === 'boolean'
+        ? src.stopOnFillError
+        : DEFAULT_AUTORUN_SETTINGS.stopOnFillError,
+    autoFinishTest:
+      typeof src.autoFinishTest === 'boolean'
+        ? src.autoFinishTest
+        : DEFAULT_AUTORUN_SETTINGS.autoFinishTest,
+  };
+}
+
+function normalizeAutoRunState(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawSolved = Number(src.solvedCount);
+  const rawNext = Number(src.nextActionAt);
+  return {
+    active: Boolean(src.active),
+    startedAt: Number(src.startedAt) || 0,
+    updatedAt: Number(src.updatedAt) || 0,
+    solvedCount: Number.isFinite(rawSolved) && rawSolved >= 0 ? Math.floor(rawSolved) : 0,
+    phase: typeof src.phase === 'string' && src.phase ? src.phase : 'idle',
+    statusText: typeof src.statusText === 'string' ? src.statusText : '',
+    nextActionAt: Number.isFinite(rawNext) && rawNext > 0 ? Math.floor(rawNext) : 0,
+  };
+}
+
+function formatAutoRunStatus(state, now = Date.now()) {
+  const solved = state.solvedCount;
+  const remainingSec =
+    state.nextActionAt > now ? Math.max(1, Math.ceil((state.nextActionAt - now) / 1000)) : 0;
+
+  if (state.active) {
+    if (state.phase === 'rpm_wait') {
+      return {
+        tone: 'waiting',
+        text: remainingSec > 0 ? `RPM wait: ${remainingSec}s` : 'RPM wait…',
+      };
+    }
+    if (state.phase === 'delay_wait') {
+      return {
+        tone: 'running',
+        text:
+          remainingSec > 0
+            ? `Running • Solved: ${solved} • Delay ${remainingSec}s`
+            : `Running • Solved: ${solved}`,
+      };
+    }
+    if (state.phase === 'solving') {
+      return { tone: 'running', text: `Running • Solved: ${solved} • Solving…` };
+    }
+    if (state.phase === 'submitting') {
+      return { tone: 'running', text: `Running • Solved: ${solved} • Submitting…` };
+    }
+    if (state.phase === 'navigating') {
+      return { tone: 'running', text: `Running • Solved: ${solved} • Next task…` };
+    }
+    if (remainingSec > 0) {
+      return { tone: 'running', text: `Running • Solved: ${solved} • Delay ${remainingSec}s` };
+    }
+    return {
+      tone: 'running',
+      text: state.statusText ? `Running • Solved: ${solved} • ${state.statusText}` : `Running • Solved: ${solved}`,
+    };
+  }
+
+  if (state.phase === 'finished') {
+    return { tone: 'finished', text: `Finished (${solved} solved)` };
+  }
+  if (state.phase === 'stopped') {
+    return {
+      tone: 'stopped',
+      text: state.statusText ? `Stopped: ${state.statusText}` : `Stopped (${solved} solved)`,
+    };
+  }
+  return { tone: 'idle', text: 'Idle' };
+}
+
+function updateAutoRunTicker() {
+  const needsTick = autoRunState.nextActionAt > Date.now();
+  if (needsTick && !autoRunTicker) {
+    autoRunTicker = setInterval(() => {
+      const now = Date.now();
+      renderAutoRunStatusOnly(now);
+      if (autoRunState.nextActionAt <= now && autoRunTicker) {
+        clearInterval(autoRunTicker);
+        autoRunTicker = null;
+      }
+    }, 500);
+  } else if (!needsTick && autoRunTicker) {
+    clearInterval(autoRunTicker);
+    autoRunTicker = null;
+  }
+}
+
+function renderAutoRunStatusOnly(now = Date.now()) {
+  const { tone, text } = formatAutoRunStatus(autoRunState, now);
+  elements.autoRunStatusBadge.className = `autorun-status-badge ${tone}`;
+  elements.autoRunStatusBadge.textContent = text;
+  elements.autoRunStatusBadge.title = text;
+}
+
+function renderAutoRunControls() {
+  const isRunning = Boolean(autoRunState.active);
+  elements.autoRunToggleBtn.classList.toggle('is-running', isRunning);
+  elements.autoRunToggleBtn.textContent = isRunning ? '⏹ Stop Auto-Run' : '▶ Start Auto-Run';
+  elements.autoRunToggleBtn.title = isRunning
+    ? 'Stop automated test solving'
+    : 'Start automated test solving on the active tab';
+
+  renderAutoRunStatusOnly(Date.now());
+  updateAutoRunTicker();
+}
+
+function renderAutoRunSettingsInputs(force = false) {
+  if (force || document.activeElement !== elements.autoRunMinSec) {
+    elements.autoRunMinSec.value = String(autoRunSettings.minSec);
+  }
+  if (force || document.activeElement !== elements.autoRunMaxSec) {
+    elements.autoRunMaxSec.value = String(autoRunSettings.maxSec);
+  }
+  if (force || document.activeElement !== elements.autoRunMaxPerMin) {
+    elements.autoRunMaxPerMin.value = String(autoRunSettings.maxPerMin);
+  }
+  elements.autoRunStopOnFillError.checked = Boolean(autoRunSettings.stopOnFillError);
+  elements.autoRunAutoFinishTest.checked = Boolean(autoRunSettings.autoFinishTest);
+}
+
+async function persistAutoRunSettingsFromInputs() {
+  const nextSettings = normalizeAutoRunSettings({
+    minSec: elements.autoRunMinSec.value,
+    maxSec: elements.autoRunMaxSec.value,
+    maxPerMin: elements.autoRunMaxPerMin.value,
+    stopOnFillError: elements.autoRunStopOnFillError.checked,
+    autoFinishTest: elements.autoRunAutoFinishTest.checked,
+  });
+
+  autoRunSettings = nextSettings;
+  renderAutoRunSettingsInputs(true);
+  await chrome.storage.local.set({ [AUTORUN_SETTINGS_KEY]: autoRunSettings });
+  showStatus('Auto-Run saved');
+}
+
+async function toggleAutoRun() {
+  elements.autoRunToggleBtn.disabled = true;
+  try {
+    if (autoRunState.active) {
+      const res = await sendBgMessage({
+        type: 'STOP_AUTORUN',
+        reason: 'Stopped from popup',
+      });
+      if (res && res.ok && res.state) {
+        autoRunState = normalizeAutoRunState(res.state);
+        renderAutoRunControls();
+        showStatus('Auto-Run stopped', 'warn');
+      } else {
+        showStatus(res?.error || 'Failed to stop Auto-Run', 'error');
+      }
+    } else {
+      await persistAutoRunSettingsFromInputs();
+      const res = await sendBgMessage({ type: 'START_AUTORUN' });
+      if (res && res.ok && res.state) {
+        autoRunState = normalizeAutoRunState(res.state);
+        renderAutoRunControls();
+        showStatus('Auto-Run started');
+      } else {
+        showStatus(res?.error || 'Failed to start Auto-Run', 'error');
+      }
+    }
+  } finally {
+    elements.autoRunToggleBtn.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Auto-Fill Trigger
 // ---------------------------------------------------------------------------
 
@@ -1082,6 +1325,15 @@ function bindEvents() {
       showStatus(res.error || 'No backup provider', 'warn');
     }
   });
+
+  // Auto-Run events
+  elements.autoRunToggleBtn.addEventListener('click', toggleAutoRun);
+  for (const inputEl of [elements.autoRunMinSec, elements.autoRunMaxSec, elements.autoRunMaxPerMin]) {
+    inputEl.addEventListener('change', persistAutoRunSettingsFromInputs);
+    inputEl.addEventListener('blur', persistAutoRunSettingsFromInputs);
+  }
+  elements.autoRunStopOnFillError.addEventListener('change', persistAutoRunSettingsFromInputs);
+  elements.autoRunAutoFinishTest.addEventListener('change', persistAutoRunSettingsFromInputs);
 
   // Providers toolbar
   elements.addProviderBtn.addEventListener('click', () => openProviderForm(null));
@@ -1195,6 +1447,14 @@ function bindEvents() {
         changes[STORAGE_KEYS.FETCHED_MODELS].newValue
       );
     }
+    if (changes[AUTORUN_SETTINGS_KEY]) {
+      autoRunSettings = normalizeAutoRunSettings(changes[AUTORUN_SETTINGS_KEY].newValue);
+      renderAutoRunSettingsInputs();
+    }
+    if (changes[AUTORUN_STATE_KEY]) {
+      autoRunState = normalizeAutoRunState(changes[AUTORUN_STATE_KEY].newValue);
+      renderAutoRunControls();
+    }
   });
 }
 
@@ -1209,14 +1469,20 @@ async function init() {
         STORAGE_KEYS.BUDGET,
         STORAGE_KEYS.FETCHED_MODELS,
         STORAGE_KEYS.LOGS,
+        AUTORUN_SETTINGS_KEY,
+        AUTORUN_STATE_KEY,
       ])) || {};
 
     fetchedModelsByProvider = normalizeFetchedModelsMap(stored[STORAGE_KEYS.FETCHED_MODELS]);
     profilesStore = normalizeLocalProfilesStore(stored[STORAGE_KEYS.PROFILES]);
     currentBudget = normalizeBudget(stored[STORAGE_KEYS.BUDGET]);
     currentLogs = Array.isArray(stored[STORAGE_KEYS.LOGS]) ? stored[STORAGE_KEYS.LOGS] : [];
+    autoRunSettings = normalizeAutoRunSettings(stored[AUTORUN_SETTINGS_KEY]);
+    autoRunState = normalizeAutoRunState(stored[AUTORUN_STATE_KEY]);
 
     renderActiveStrip();
+    renderAutoRunSettingsInputs(true);
+    renderAutoRunControls();
     renderProvidersList();
     renderBudget(currentBudget, true);
     renderLogs(currentLogs);
@@ -1224,9 +1490,14 @@ async function init() {
     if (!stored[STORAGE_KEYS.BUDGET]) {
       await chrome.storage.local.set({ [STORAGE_KEYS.BUDGET]: currentBudget });
     }
+    if (!stored[AUTORUN_SETTINGS_KEY]) {
+      await chrome.storage.local.set({ [AUTORUN_SETTINGS_KEY]: autoRunSettings });
+    }
   } catch (err) {
     console.error('[YaKlass QA] Failed to initialize popup:', err);
     renderActiveStrip();
+    renderAutoRunSettingsInputs(true);
+    renderAutoRunControls();
     renderProvidersList();
     renderBudget(DEFAULT_BUDGET, true);
     renderLogs([]);
