@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YaKlass QA Assistant</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="popup">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo-dot" aria-hidden="true"></span>
+        <div class="brand-text">
+          <h1>YaKlass QA Assistant</h1>
+          <span id="saveStatus" class="save-status" role="status" aria-live="polite"></span>
+        </div>
+      </div>
+      <button
+        id="autoFillBtn"
+        type="button"
+        class="primary-btn"
+        title="Trigger auto-fill on the active browser tab"
+      >
+        Auto-Fill Active Task
+      </button>
+    </header>
+
+    <!-- Active Provider Status Strip -->
+    <section class="active-strip" aria-label="Active Provider Status">
+      <div class="active-strip-info">
+        <span id="activeStatusDot" class="status-dot idle" aria-hidden="true"></span>
+        <span class="active-label">Active:</span>
+        <span id="activeProviderLabel" class="active-provider-text" title="No active provider">None configured</span>
+      </div>
+      <button
+        id="nextProviderBtn"
+        type="button"
+        class="chip-btn"
+        title="Force-switch to the next enabled provider"
+      >
+        Next &#x21BB;
+      </button>
+    </section>
+
+    <!-- Providers Pool Section -->
+    <section class="card" aria-labelledby="providersHeading">
+      <div class="section-header">
+        <div class="section-title-group">
+          <h2 id="providersHeading" class="section-title">Providers</h2>
+          <span id="providersCountBadge" class="count-badge">0</span>
+        </div>
+        <div class="toolbar-actions">
+          <button
+            id="resetStatusesBtn"
+            type="button"
+            class="subtle-btn"
+            title="Clear all cooldowns, errors, and invalid statuses"
+          >
+            Reset Statuses
+          </button>
+          <button id="addProviderBtn" type="button" class="accent-outline-btn">
+            + Add Provider
+          </button>
+        </div>
+      </div>
+
+      <!-- Scrollable List View -->
+      <div id="providersListView" class="providers-list-wrapper">
+        <div id="providersList" class="providers-list" role="list"></div>
+        <div id="providersEmptyState" class="empty-state hidden">
+          No providers configured yet. Click <strong>+ Add Provider</strong> to get started.
+        </div>
+      </div>
+
+      <!-- Add / Edit Provider Form -->
+      <form id="providerForm" class="provider-form hidden" novalidate>
+        <div class="form-header">
+          <span id="providerFormTitle" class="form-title">Add Provider</span>
+          <button id="cancelProviderTopBtn" type="button" class="icon-close-btn" aria-label="Cancel">&times;</button>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="formProviderType">Provider</label>
+            <select id="formProviderType"></select>
+          </div>
+          <div class="field">
+            <label for="formProviderName">Display Name</label>
+            <input
+              id="formProviderName"
+              type="text"
+              placeholder="e.g. Gemini Backup"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="formApiKey">API Key</label>
+            <div class="api-key-actions">
+              <span id="providerKeyHint" class="api-key-hint"></span>
+              <a
+                id="providerKeyLink"
+                class="api-key-link"
+                href="#"
+                target="_blank"
+                rel="noopener noreferrer"
+              >Get API Key &#x2197;</a>
+            </div>
+          </div>
+          <div class="input-with-action">
+            <input
+              id="formApiKey"
+              type="password"
+              placeholder="Paste API key..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button
+              id="toggleFormKeyBtn"
+              type="button"
+              class="secondary-btn"
+              aria-label="Show API key"
+              aria-pressed="false"
+            >
+              Show
+            </button>
+          </div>
+        </div>
+
+        <div id="formBaseUrlSection" class="field">
+          <div class="label-row">
+            <label for="formBaseUrl">Base URL</label>
+            <button id="toggleBaseUrlBtn" type="button" class="link-btn hidden">Hide</button>
+          </div>
+          <div id="formBaseUrlInputWrap">
+            <input
+              id="formBaseUrl"
+              type="text"
+              placeholder="https://api.example.com/v1"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+          <div id="formBaseUrlCollapsedHint" class="collapsed-url-row hidden">
+            <span id="formBaseUrlPreview" class="mono-truncate"></span>
+            <button id="expandBaseUrlBtn" type="button" class="link-btn">Edit URL</button>
+          </div>
+        </div>
+
+        <!-- Model Selector -->
+        <div class="field">
+          <div class="label-row">
+            <label for="formModelSelect">Model</label>
+            <span id="formSelectedModelPreview" class="mono-hint"></span>
+          </div>
+          <div class="input-with-action">
+            <select id="formModelSelect"></select>
+            <button
+              id="formFetchModelsBtn"
+              type="button"
+              class="secondary-btn"
+              title="Fetch available models from this provider API"
+            >
+              Fetch Models
+            </button>
+          </div>
+          <input
+            id="formCustomModelInput"
+            type="text"
+            placeholder="Filter list or enter custom model ID..."
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <p id="formFetchStatus" class="field-hint hidden" role="status" aria-live="polite"></p>
+        </div>
+
+        <div class="form-row-2 align-center">
+          <div class="field" id="formReasoningField">
+            <label for="formReasoningLevel">Reasoning Level</label>
+            <select id="formReasoningLevel">
+              <option value="default">Default (off)</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+            </select>
+          </div>
+
+          <label
+            class="checkbox-field"
+            for="formSupportsVision"
+            title="When unchecked, this text-only provider is automatically skipped on tasks that include images or diagrams."
+          >
+            <input id="formSupportsVision" type="checkbox" />
+            <span>Supports Images / Vision &#x1F441;</span>
+          </label>
+        </div>
+
+        <div class="form-row-2">
+          <div class="field">
+            <label for="formInputPrice">Input ($/1M)</label>
+            <input
+              id="formInputPrice"
+              type="text"
+              inputmode="decimal"
+              value="0"
+              placeholder="0"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+          <div class="field">
+            <label for="formOutputPrice">Output ($/1M)</label>
+            <input
+              id="formOutputPrice"
+              type="text"
+              inputmode="decimal"
+              value="0"
+              placeholder="0"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+        </div>
+
+        <p id="formErrorHint" class="field-hint error hidden" role="alert"></p>
+
+        <div class="form-actions">
+          <button id="cancelProviderBtn" type="button" class="secondary-btn">Cancel</button>
+          <button id="saveProviderBtn" type="submit" class="primary-btn">Save Provider</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Compact Budget Tracker -->
+    <section class="card budget-card" aria-labelledby="budgetHeading">
+      <div class="section-header">
+        <div class="section-title-group">
+          <h2 id="budgetHeading" class="section-title">Budget</h2>
+          <span id="remainingDisplay" class="balance-inline">$10.00 / $10.00</span>
+        </div>
+        <button id="resetSpentBtn" type="button" class="text-danger-btn">Reset Spent</button>
+      </div>
+
+      <div
+        class="progress-track"
+        role="progressbar"
+        aria-label="Budget spent percentage"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-valuenow="0"
+        id="budgetProgressBar"
+      >
+        <div id="budgetProgressFill" class="progress-fill"></div>
+      </div>
+
+      <div class="stats-row">
+        <div class="stat-pill">
+          <span class="stat-label">Spent</span>
+          <span id="totalSpentDisplay" class="stat-value">$0.0000</span>
+        </div>
+        <div class="stat-pill">
+          <span class="stat-label">Reqs</span>
+          <span id="requestCountDisplay" class="stat-value">0</span>
+        </div>
+        <div class="stat-pill">
+          <span class="stat-label">Last</span>
+          <span id="lastCostDisplay" class="stat-value">$0.0000</span>
+        </div>
+      </div>
+
+      <div class="compact-inputs-row">
+        <div class="compact-field">
+          <label for="remainingBudgetInput">Remaining ($)</label>
+          <input
+            id="remainingBudgetInput"
+            type="text"
+            inputmode="decimal"
+            value="10.00"
+            placeholder="10.00"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <div class="compact-field">
+          <label for="totalBudgetInput">Max Budget ($)</label>
+          <input
+            id="totalBudgetInput"
+            type="text"
+            inputmode="decimal"
+            value="10.00"
+            placeholder="10.00"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <button id="saveBudgetBtn" type="button" class="secondary-btn">Save</button>
+      </div>
+      <p id="budgetErrorHint" class="field-hint error hidden" role="alert"></p>
+    </section>
+
+    <!-- Live Output & Logs Console -->
+    <section class="card console-card" aria-labelledby="logsHeading">
+      <div class="section-header">
+        <div class="section-title-group">
+          <h2 id="logsHeading" class="section-title">Output &amp; Logs</h2>
+          <span id="logsCountBadge" class="count-badge">0</span>
+        </div>
+        <div class="toolbar-actions">
+          <button id="copyLogsBtn" type="button" class="subtle-btn" title="Copy logs to clipboard">Copy Logs</button>
+          <button id="clearLogsBtn" type="button" class="subtle-btn danger-hover" title="Clear all logs">Clear</button>
+        </div>
+      </div>
+      <div id="logsConsole" class="logs-console" role="log" aria-live="polite">
+        <div id="logsEmptyState" class="logs-empty">No logs yet. Activity and errors will appear here live.</div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

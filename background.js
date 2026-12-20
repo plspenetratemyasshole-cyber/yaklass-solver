@@ -1,0 +1,2150 @@
+/**
+ * YaKlass QA Assistant — Background Service Worker (Manifest V3 ES Module)
+ *
+ * Responsibilities:
+ * 1. Manage multi-provider profiles (`qaProfiles`) with automatic one-time migration
+ *    from legacy `qaSettings` + `qaCustomPricing`.
+ * 2. Persist masked diagnostic logs (`qaLogs`, up to 120 newest-first entries).
+ * 3. Handle `RUN_ANALYSIS` messages from `content.js` with CORS-safe image resolution
+ *    and smart vision-aware multi-provider failover via `providers.js`.
+ * 4. Calculate real-time token costs (`profile.pricing` -> `pricing.js` fallback) and
+ *    atomically update `qaBudget` in `chrome.storage.local`.
+ * 5. Handle control messages: `SET_ACTIVE_PROFILE`, `NEXT_ACTIVE_PROFILE`,
+ *    `FETCH_PROVIDER_MODELS`, `RESET_PROFILE_STATUSES`, and `CLEAR_LOGS`.
+ */
+
+import {
+  DEFAULT_BUDGET,
+  DEFAULT_SETTINGS,
+  MODEL_PRICING,
+  REASONING_LEVELS,
+  STORAGE_KEYS,
+  calculateProfileRequestCost,
+  calculateRequestCost,
+  getActiveModelId,
+  getEffectiveModelPricing,
+  getEffectiveProfilePricing,
+  normalizeBudget,
+  normalizeSettings,
+  parseDecimalInput,
+} from './pricing.js';
+
+import {
+  PROVIDER_PRESETS,
+  callProviderModel,
+  fetchModelsForProvider,
+} from './providers.js';
+
+const MAX_IMAGE_PARTS = 15;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB safety cap per image
+const MAX_INLINE_SVG_TEXT_CHARS = 12000;
+const IMAGE_FETCH_TIMEOUT_MS = 10000;
+const BASE64_CHUNK_SIZE = 0x2000; // 8 KB chunks avoid call-stack overflow across engines
+
+const MAX_LOG_ENTRIES = 120;
+const MAX_LOG_DETAILS_CHARS = 4000;
+const DEFAULT_COOLDOWN_SEC = 65;
+
+const VALID_LOG_LEVELS = new Set(['info', 'success', 'warn', 'error']);
+const VALID_PROFILE_STATUSES = new Set(['idle', 'ok', 'cooldown', 'invalid']);
+
+const SUPPORTED_INLINE_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/heic',
+  'image/heif',
+]);
+
+const SYSTEM_INSTRUCTION = [
+  'You are a meticulous STEM, humanities, and QA form-analysis assistant solving interactive exercises (primarily from yaklass.ru).',
+  '',
+  'Core directives:',
+  '1. Examine the pageTitle, promptText, LaTeX/math expressions, Markdown tables, field constraints (type, numericLocale, maxLength, units, context, tableContext, options), dragItems, dropZones, and EVERY attached image/diagram ([IMAGE: image_N]) carefully.',
+  '2. Verify every calculation, sign, unit conversion, formula transformation, and logical deduction internally before producing the final JSON.',
+  '3. Follow ALL formatting rules stated in the prompt and field metadata strictly:',
+  '   - Decimal separator: respect explicit prompt instructions and Russian numeric fields (`numericLocale: "ru"` or prompts requesting comma decimals vs dot decimals).',
+  '   - Rounding & precision: obey exact rounding rules (integers, tenths, hundredths, significant digits, irreducible fractions).',
+  '   - Units: do NOT repeat units inside the input value when the unit is already printed immediately outside the field (`units.after` / `context.after`) unless the prompt explicitly asks to include units.',
+  '   - Case sensitivity, spelling, punctuation, and exact option strings must match the task requirements.',
+  '4. Map answers precisely to the extracted interactive controls:',
+  '   - Text / number / textarea / contenteditable / math_editor fields -> `answers` entry with `fieldId`, `action: "fill"`, and `value` set to the exact string to enter.',
+  '   - Radio groups -> `answers` entry using the chosen option\'s exact `fieldId` (from `group.options[].fieldId`) with `action: "check"` and `checked: true`.',
+  '   - Checkboxes -> `answers` entry for every checkbox that must be checked (`action: "check"`, `checked: true`), and also for any currently-checked checkbox (`checked: true`) that should be unchecked (`action: "check"`, `checked: false`).',
+  '   - Select dropdowns -> `answers` entry with `fieldId`, `action: "select"`, setting `value` to the exact matching `option.value` and `optionText` to the exact matching `option.text`.',
+  '   - Clickable option buttons/cards -> `answers` entry with `fieldId`, `action: "click"`, and `checked: true` (or `checked: false` if currently selected and should be deselected).',
+  '   - Drag-and-drop matching (`dropZones` with `kind: "dropzone"`) -> `dragActions` entries `{ sourceId, targetId }` using exact `dragId` and `dropId` values, respecting `boxId`/`groupId` and `reusable` flags.',
+  '   - Sortable lists (`dropZones` with `kind: "sortable_list"`) -> `reorderActions` entries `{ containerFieldId, orderedItemIds }` using the container\'s `dropId` and listing ALL its `dragId` items in the exact target order.',
+  '5. Write `explanation` as a concise summary of the solution in the SAME language as the task.',
+  '6. Return ONLY valid JSON strictly conforming to the provided response schema. Do not wrap in markdown fences or add extra commentary.',
+].join('\n');
+
+const RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    answers: {
+      type: 'ARRAY',
+      description: 'Answers for input, textarea, select, radio, checkbox, math/rich editor, and clickable fields.',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          fieldId: {
+            type: 'STRING',
+            description: 'Exact fieldId from the extracted fields list (for radio choices, use the specific option fieldId).',
+          },
+          action: {
+            type: 'STRING',
+            enum: ['fill', 'check', 'select', 'click'],
+            description: 'Interaction type to apply to the field.',
+          },
+          value: {
+            type: 'STRING',
+            nullable: true,
+            description: 'Exact string value for fill/select actions (null if not applicable).',
+          },
+          checked: {
+            type: 'BOOLEAN',
+            nullable: true,
+            description: 'Desired checked/selected boolean state for check/click actions (null if not applicable).',
+          },
+          optionText: {
+            type: 'STRING',
+            nullable: true,
+            description: 'Exact visible option text for select/radio actions (null if not applicable).',
+          },
+        },
+        required: ['fieldId', 'action'],
+      },
+    },
+    dragActions: {
+      type: 'ARRAY',
+      description: 'Drag-and-drop assignments from draggable source items to dropzone targets.',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          sourceId: {
+            type: 'STRING',
+            description: 'Exact dragId of the draggable item.',
+          },
+          targetId: {
+            type: 'STRING',
+            description: 'Exact dropId of the destination dropzone.',
+          },
+        },
+        required: ['sourceId', 'targetId'],
+      },
+    },
+    reorderActions: {
+      type: 'ARRAY',
+      description: 'Target ordering for sortable list containers.',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          containerFieldId: {
+            type: 'STRING',
+            description: 'Exact dropId of the sortable_list container.',
+          },
+          orderedItemIds: {
+            type: 'ARRAY',
+            items: { type: 'STRING' },
+            description: 'Complete list of item dragIds in the desired final order.',
+          },
+        },
+        required: ['containerFieldId', 'orderedItemIds'],
+      },
+    },
+    explanation: {
+      type: 'STRING',
+      description: 'Concise summary of the solution written in the same language as the task.',
+    },
+  },
+  required: ['answers', 'dragActions', 'reorderActions', 'explanation'],
+};
+
+/**
+ * Serialized promise queues to guarantee atomic read-modify-write updates
+ * to `qaBudget`, `qaProfiles`, and `qaLogs` even under concurrent activity.
+ */
+let budgetUpdateChain = Promise.resolve();
+let profilesUpdateChain = Promise.resolve();
+let logUpdateChain = Promise.resolve();
+
+/**
+ * In-memory registry of known profile API keys so log redaction always masks them
+ * even if an upstream provider echoes a key inside an error response.
+ */
+const knownApiKeysCache = new Set();
+
+function rememberApiKey(apiKey) {
+  if (typeof apiKey === 'string') {
+    const trimmed = apiKey.trim();
+    if (trimmed.length >= 6) {
+      knownApiKeysCache.add(trimmed);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API Key Masking & Persistent Diagnostic Logging (`qaLogs`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Mask an API key for safe display in logs (e.g. `sk-...9fA`, `AIza...7xQ`).
+ *
+ * @param {string} apiKey
+ * @returns {string}
+ */
+export function maskApiKey(apiKey) {
+  const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (!trimmed) {
+    return '';
+  }
+  if (trimmed.length <= 6) {
+    return '***';
+  }
+  if (trimmed.length <= 8) {
+    return `${trimmed.slice(0, 2)}...${trimmed.slice(-2)}`;
+  }
+  const prefixLen = trimmed.startsWith('sk-') ? 3 : 4;
+  return `${trimmed.slice(0, prefixLen)}...${trimmed.slice(-3)}`;
+}
+
+/**
+ * Redact known profile API keys and common bearer/API key patterns from arbitrary text.
+ *
+ * @param {unknown} input
+ * @param {string[]} [extraKeys]
+ * @returns {string}
+ */
+export function redactSecrets(input, extraKeys = []) {
+  let text = typeof input === 'string' ? input : String(input ?? '');
+  if (!text) {
+    return '';
+  }
+
+  const allKeys = new Set(knownApiKeysCache);
+  if (Array.isArray(extraKeys)) {
+    for (const key of extraKeys) {
+      if (typeof key === 'string' && key.trim().length >= 6) {
+        allKeys.add(key.trim());
+      }
+    }
+  }
+
+  // Replace longest keys first to avoid partial-match artifacts
+  const sortedKeys = Array.from(allKeys).sort((a, b) => b.length - a.length);
+  for (const key of sortedKeys) {
+    if (text.includes(key)) {
+      text = text.split(key).join(maskApiKey(key));
+    }
+  }
+
+  // Scrub common provider key formats that may appear in raw error responses
+  text = text.replace(
+    /\b(AIza[0-9A-Za-z\-_]{16,}|sk-(?:or-v1-|proj-)?[0-9A-Za-z\-_]{10,}|gsk_[0-9A-Za-z\-_]{10,}|nvapi-[0-9A-Za-z\-_]{10,}|ghp_[0-9A-Za-z\-_]{10,}|github_pat_[0-9A-Za-z\-_]{10,})\b/g,
+    (match) => maskApiKey(match)
+  );
+  text = text.replace(
+    /\b(Bearer\s+)([0-9A-Za-z\-._~+/]{10,}=*)/gi,
+    (_full, prefix, token) => `${prefix}${maskApiKey(token)}`
+  );
+
+  return text;
+}
+
+/**
+ * Format a concise, masked profile tag for diagnostic logs:
+ * e.g. `Mistral [mistral-large-latest] (sk-...9fA)`.
+ *
+ * @param {{ name?: string, model?: string, apiKey?: string }} profile
+ * @returns {string}
+ */
+function formatProfileLogTag(profile) {
+  const name = profile && profile.name ? String(profile.name) : 'Provider';
+  const model = profile && profile.model ? String(profile.model) : 'unknown';
+  const masked = profile && profile.apiKey ? maskApiKey(profile.apiKey) : '';
+  return masked ? `${name} [${model}] (${masked})` : `${name} [${model}]`;
+}
+
+/**
+ * Truncate a string to a maximum character length.
+ *
+ * @param {unknown} text
+ * @param {number} maxLen
+ * @returns {string}
+ */
+function truncateText(text, maxLen) {
+  const str = String(text ?? '').trim();
+  if (str.length <= maxLen) {
+    return str;
+  }
+  return `${str.slice(0, maxLen)}...`;
+}
+
+/**
+ * Convert an arbitrary raw error value into a compact string for `qaLogs.details`.
+ *
+ * @param {unknown} rawError
+ * @param {string} [fallback]
+ * @returns {string}
+ */
+function stringifyErrorDetails(rawError, fallback = '') {
+  if (rawError === null || rawError === undefined || rawError === '') {
+    return truncateText(fallback, MAX_LOG_DETAILS_CHARS);
+  }
+  if (typeof rawError === 'string') {
+    return truncateText(rawError, MAX_LOG_DETAILS_CHARS);
+  }
+  if (rawError instanceof Error) {
+    return truncateText(rawError.stack || rawError.message, MAX_LOG_DETAILS_CHARS);
+  }
+  try {
+    return truncateText(JSON.stringify(rawError), MAX_LOG_DETAILS_CHARS);
+  } catch {
+    return truncateText(String(rawError) || fallback, MAX_LOG_DETAILS_CHARS);
+  }
+}
+
+/**
+ * Append a persistent diagnostic log entry to `chrome.storage.local.qaLogs`
+ * (newest first, capped at 120 entries, with API keys automatically masked).
+ *
+ * @param {'info' | 'success' | 'warn' | 'error'} level
+ * @param {string} message
+ * @param {unknown} [details]
+ * @returns {Promise<{ id: string, ts: number, level: string, message: string, details: string } | null>}
+ */
+export function appendLog(level, message, details = '') {
+  const normalizedLevel = VALID_LOG_LEVELS.has(level) ? level : 'info';
+  const safeMessage = redactSecrets(truncateText(message, 600));
+  const safeDetails = redactSecrets(stringifyErrorDetails(details, ''));
+  const entry = {
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    ts: Date.now(),
+    level: normalizedLevel,
+    message: safeMessage,
+    details: safeDetails,
+  };
+
+  const runAppend = async () => {
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+      return entry;
+    }
+    try {
+      const stored = (await chrome.storage.local.get([STORAGE_KEYS.LOGS])) || {};
+      const existing = Array.isArray(stored[STORAGE_KEYS.LOGS]) ? stored[STORAGE_KEYS.LOGS] : [];
+      const nextLogs = [entry, ...existing].slice(0, MAX_LOG_ENTRIES);
+      await chrome.storage.local.set({ [STORAGE_KEYS.LOGS]: nextLogs });
+      return entry;
+    } catch (err) {
+      console.error('[YaKlass QA] Failed to persist log entry:', err);
+      return null;
+    }
+  };
+
+  const next = logUpdateChain.then(runAppend, runAppend);
+  logUpdateChain = next.catch(() => {});
+  return next;
+}
+
+/**
+ * Clear all persistent diagnostic logs in `chrome.storage.local.qaLogs`.
+ *
+ * @returns {Promise<{ ok: true }>}
+ */
+export function clearLogs() {
+  const runClear = async () => {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      await chrome.storage.local.set({ [STORAGE_KEYS.LOGS]: [] });
+    }
+    return { ok: true };
+  };
+
+  const next = logUpdateChain.then(runClear, runClear);
+  logUpdateChain = next.catch(() => {});
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Provider Profiles Storage & One-Time Migration (`qaProfiles`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalize a single provider profile to guarantee the strict `qaProfiles` contract.
+ *
+ * @param {Record<string, unknown> | null | undefined} raw
+ * @param {number} [index]
+ * @param {number} [now]
+ * @returns {Record<string, any>}
+ */
+export function normalizeProfile(raw, index = 0, now = Date.now()) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawType = typeof src.providerType === 'string' ? src.providerType.trim() : 'gemini';
+  const providerType = Object.prototype.hasOwnProperty.call(PROVIDER_PRESETS, rawType) ? rawType : 'gemini';
+  const preset = PROVIDER_PRESETS[providerType];
+
+  const id =
+    typeof src.id === 'string' && src.id.trim() ? src.id.trim() : `prof_${index + 1}`;
+  const name =
+    typeof src.name === 'string' && src.name.trim() ? src.name.trim() : preset.name;
+  const baseUrl =
+    typeof src.baseUrl === 'string' && src.baseUrl.trim() ? src.baseUrl.trim() : preset.baseUrl;
+  const apiKey = typeof src.apiKey === 'string' ? src.apiKey.trim() : '';
+  const model =
+    typeof src.model === 'string' && src.model.trim() ? src.model.trim() : preset.defaultModel;
+
+  const rawReasoning =
+    typeof src.reasoningLevel === 'string' ? src.reasoningLevel.trim().toLowerCase() : '';
+  const reasoningLevel =
+    rawReasoning === 'default' || REASONING_LEVELS.includes(rawReasoning)
+      ? rawReasoning
+      : DEFAULT_SETTINGS.reasoningLevel;
+
+  const supportsVision =
+    typeof src.supportsVision === 'boolean' ? src.supportsVision : preset.supportsVisionDefault;
+  const enabled = typeof src.enabled === 'boolean' ? src.enabled : true;
+
+  let status =
+    typeof src.status === 'string' && VALID_PROFILE_STATUSES.has(src.status) ? src.status : 'idle';
+  const rawCooldown = Number(src.cooldownUntil);
+  let cooldownUntil = Number.isFinite(rawCooldown) && rawCooldown > 0 ? Math.floor(rawCooldown) : 0;
+
+  if (status === 'cooldown' && cooldownUntil <= now) {
+    status = 'idle';
+    cooldownUntil = 0;
+  }
+
+  const lastError = typeof src.lastError === 'string' ? src.lastError : '';
+  const rawSuccess = Number(src.successCount);
+  const successCount = Number.isFinite(rawSuccess) && rawSuccess >= 0 ? Math.floor(rawSuccess) : 0;
+  const rawError = Number(src.errorCount);
+  const errorCount = Number.isFinite(rawError) && rawError >= 0 ? Math.floor(rawError) : 0;
+
+  const rawPricing = src.pricing && typeof src.pricing === 'object' ? src.pricing : {};
+  const inputRate = parseDecimalInput(rawPricing.input);
+  const outputRate = parseDecimalInput(rawPricing.output);
+
+  rememberApiKey(apiKey);
+
+  return {
+    id,
+    name,
+    providerType,
+    baseUrl,
+    apiKey,
+    model,
+    reasoningLevel,
+    supportsVision,
+    enabled,
+    status,
+    cooldownUntil,
+    lastError,
+    successCount,
+    errorCount,
+    pricing: {
+      input: inputRate !== null ? inputRate : 0,
+      output: outputRate !== null ? outputRate : 0,
+    },
+  };
+}
+
+/**
+ * Normalize a `qaProfiles` store object and ensure `activeProfileId` is valid.
+ *
+ * @param {Record<string, unknown> | null | undefined} rawStore
+ * @param {number} [now]
+ * @returns {{ profiles: Array<Record<string, any>>, activeProfileId: string, expiredAnyCooldown: boolean }}
+ */
+function normalizeProfilesStore(rawStore, now = Date.now()) {
+  const src = rawStore && typeof rawStore === 'object' ? rawStore : {};
+  const rawList = Array.isArray(src.profiles) ? src.profiles : [];
+  let expiredAnyCooldown = false;
+
+  const seenIds = new Set();
+  const profiles = rawList.map((item, idx) => {
+    const hadActiveCooldown =
+      item &&
+      typeof item === 'object' &&
+      item.status === 'cooldown' &&
+      Number(item.cooldownUntil) > 0 &&
+      Number(item.cooldownUntil) <= now;
+    if (hadActiveCooldown) {
+      expiredAnyCooldown = true;
+    }
+
+    const normalized = normalizeProfile(item, idx, now);
+    if (seenIds.has(normalized.id)) {
+      let suffix = idx + 1;
+      while (seenIds.has(`${normalized.id}_${suffix}`)) {
+        suffix++;
+      }
+      normalized.id = `${normalized.id}_${suffix}`;
+    }
+    seenIds.add(normalized.id);
+    return normalized;
+  });
+
+  const rawActiveId = typeof src.activeProfileId === 'string' ? src.activeProfileId.trim() : '';
+  let activeProfileId = '';
+  if (rawActiveId && profiles.some((p) => p.id === rawActiveId)) {
+    activeProfileId = rawActiveId;
+  } else {
+    const firstUsable =
+      profiles.find((p) => p.enabled && p.apiKey.length > 0) ||
+      profiles.find((p) => p.enabled) ||
+      profiles[0];
+    activeProfileId = firstUsable ? firstUsable.id : '';
+  }
+
+  return { profiles, activeProfileId, expiredAnyCooldown };
+}
+
+/**
+ * Build an initial `qaProfiles` store by migrating existing `qaSettings` and `qaCustomPricing`
+ * (or creating a clean default Gemini profile on fresh installs).
+ *
+ * @param {Record<string, unknown>} stored
+ * @returns {{ store: { profiles: Array<Record<string, any>>, activeProfileId: string }, migratedLegacy: boolean }}
+ */
+function buildMigratedProfilesStore(stored) {
+  const hasLegacySettings = Boolean(
+    stored && stored[STORAGE_KEYS.SETTINGS] && typeof stored[STORAGE_KEYS.SETTINGS] === 'object'
+  );
+  const customPricing =
+    stored && stored[STORAGE_KEYS.CUSTOM_PRICING] && typeof stored[STORAGE_KEYS.CUSTOM_PRICING] === 'object'
+      ? stored[STORAGE_KEYS.CUSTOM_PRICING]
+      : null;
+
+  const geminiPreset = PROVIDER_PRESETS.gemini;
+  let apiKey = '';
+  let model = geminiPreset.defaultModel;
+  let reasoningLevel = DEFAULT_SETTINGS.reasoningLevel;
+  let pricing = { input: 0, output: 0 };
+
+  if (hasLegacySettings) {
+    const legacy = normalizeSettings(stored[STORAGE_KEYS.SETTINGS]);
+    apiKey = legacy.apiKey;
+    model = getActiveModelId(legacy) || geminiPreset.defaultModel;
+    reasoningLevel = legacy.reasoningLevel;
+
+    const effectivePricing = getEffectiveModelPricing(model, customPricing);
+    if (effectivePricing) {
+      pricing = {
+        input: effectivePricing.input,
+        output: effectivePricing.output,
+      };
+    }
+  }
+
+  const firstProfile = normalizeProfile(
+    {
+      id: 'prof_1',
+      name: geminiPreset.name,
+      providerType: 'gemini',
+      baseUrl: geminiPreset.baseUrl,
+      apiKey,
+      model,
+      reasoningLevel,
+      supportsVision: geminiPreset.supportsVisionDefault,
+      enabled: true,
+      status: 'idle',
+      cooldownUntil: 0,
+      lastError: '',
+      successCount: 0,
+      errorCount: 0,
+      pricing,
+    },
+    0
+  );
+
+  return {
+    store: {
+      profiles: [firstProfile],
+      activeProfileId: firstProfile.id,
+    },
+    migratedLegacy: hasLegacySettings && Boolean(apiKey),
+  };
+}
+
+/**
+ * Atomically load `qaProfiles` from `chrome.storage.local`, performing automatic one-time
+ * migration from legacy `qaSettings` + `qaCustomPricing` when `qaProfiles` does not exist yet.
+ *
+ * @returns {Promise<{ profiles: Array<Record<string, any>>, activeProfileId: string }>}
+ */
+export function ensureProfilesLoaded() {
+  const runLoad = async () => {
+    const stored =
+      (await chrome.storage.local.get([
+        STORAGE_KEYS.PROFILES,
+        STORAGE_KEYS.SETTINGS,
+        STORAGE_KEYS.CUSTOM_PRICING,
+      ])) || {};
+
+    const rawProfiles = stored[STORAGE_KEYS.PROFILES];
+    const hasProfilesStore =
+      rawProfiles && typeof rawProfiles === 'object' && Array.isArray(rawProfiles.profiles);
+
+    if (!hasProfilesStore) {
+      const { store, migratedLegacy } = buildMigratedProfilesStore(stored);
+      await chrome.storage.local.set({ [STORAGE_KEYS.PROFILES]: store });
+      if (migratedLegacy) {
+        const first = store.profiles[0];
+        void appendLog(
+          'info',
+          `Migrated legacy Gemini settings into ${formatProfileLogTag(first)}.`
+        );
+      }
+      return store;
+    }
+
+    const { profiles, activeProfileId, expiredAnyCooldown } = normalizeProfilesStore(rawProfiles);
+    const normalizedStore = { profiles, activeProfileId };
+    if (expiredAnyCooldown || rawProfiles.activeProfileId !== activeProfileId) {
+      await chrome.storage.local.set({ [STORAGE_KEYS.PROFILES]: normalizedStore });
+    }
+    return normalizedStore;
+  };
+
+  const next = profilesUpdateChain.then(runLoad, runLoad);
+  profilesUpdateChain = next.catch(() => {});
+  return next;
+}
+
+/**
+ * Atomically read-modify-write `qaProfiles` in `chrome.storage.local`.
+ * Ensures one-time migration has occurred before applying `mutator(store)`.
+ *
+ * @template T
+ * @param {(store: { profiles: Array<Record<string, any>>, activeProfileId: string }) => { changed?: boolean, value?: T } | void} mutator
+ * @returns {Promise<{ store: { profiles: Array<Record<string, any>>, activeProfileId: string }, value: T | undefined }>}
+ */
+function mutateProfilesStore(mutator) {
+  const runMutate = async () => {
+    const stored =
+      (await chrome.storage.local.get([
+        STORAGE_KEYS.PROFILES,
+        STORAGE_KEYS.SETTINGS,
+        STORAGE_KEYS.CUSTOM_PRICING,
+      ])) || {};
+
+    const rawProfiles = stored[STORAGE_KEYS.PROFILES];
+    const hasProfilesStore =
+      rawProfiles && typeof rawProfiles === 'object' && Array.isArray(rawProfiles.profiles);
+
+    let store;
+    let mustPersist = false;
+    if (!hasProfilesStore) {
+      const migrated = buildMigratedProfilesStore(stored);
+      store = migrated.store;
+      mustPersist = true;
+    } else {
+      const normalized = normalizeProfilesStore(rawProfiles);
+      store = { profiles: normalized.profiles, activeProfileId: normalized.activeProfileId };
+      if (normalized.expiredAnyCooldown || rawProfiles.activeProfileId !== normalized.activeProfileId) {
+        mustPersist = true;
+      }
+    }
+
+    const outcome = (typeof mutator === 'function' ? mutator(store) : null) || {};
+    const changed = outcome.changed !== false;
+
+    if (changed || mustPersist) {
+      await chrome.storage.local.set({ [STORAGE_KEYS.PROFILES]: store });
+    }
+
+    return { store, value: outcome.value };
+  };
+
+  const next = profilesUpdateChain.then(runMutate, runMutate);
+  profilesUpdateChain = next.catch(() => {});
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// Storage Initialization
+// ---------------------------------------------------------------------------
+
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(async () => {
+    try {
+      const stored =
+        (await chrome.storage.local.get([
+          STORAGE_KEYS.SETTINGS,
+          STORAGE_KEYS.BUDGET,
+          STORAGE_KEYS.LOGS,
+        ])) || {};
+      const initialWrite = {};
+
+      if (!stored[STORAGE_KEYS.SETTINGS] || typeof stored[STORAGE_KEYS.SETTINGS] !== 'object') {
+        initialWrite[STORAGE_KEYS.SETTINGS] = { ...DEFAULT_SETTINGS };
+      } else {
+        initialWrite[STORAGE_KEYS.SETTINGS] = normalizeSettings(stored[STORAGE_KEYS.SETTINGS]);
+      }
+
+      if (!stored[STORAGE_KEYS.BUDGET] || typeof stored[STORAGE_KEYS.BUDGET] !== 'object') {
+        initialWrite[STORAGE_KEYS.BUDGET] = { ...DEFAULT_BUDGET };
+      } else {
+        initialWrite[STORAGE_KEYS.BUDGET] = normalizeBudget(stored[STORAGE_KEYS.BUDGET]);
+      }
+
+      if (!Array.isArray(stored[STORAGE_KEYS.LOGS])) {
+        initialWrite[STORAGE_KEYS.LOGS] = [];
+      }
+
+      await chrome.storage.local.set(initialWrite);
+      await ensureProfilesLoaded();
+    } catch (err) {
+      console.error('[YaKlass QA] Failed to initialize default storage on install:', err);
+    }
+  });
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    ensureProfilesLoaded().catch((err) => {
+      console.error('[YaKlass QA] Failed to load profiles on startup:', err);
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Binary, Base64 & MIME Utilities
+// ---------------------------------------------------------------------------
+
+/**
+ * Convert an ArrayBuffer or TypedArray/ArrayBufferView to a base64 string using chunked conversion
+ * to avoid call-stack overflow on large images.
+ *
+ * @param {ArrayBuffer | ArrayBufferView} input
+ * @returns {string}
+ */
+export function arrayBufferToBase64(input) {
+  if (!input) {
+    return '';
+  }
+  const bytes =
+    input instanceof Uint8Array
+      ? input
+      : ArrayBuffer.isView(input)
+        ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+        : new Uint8Array(input);
+  if (bytes.byteLength === 0) {
+    return '';
+  }
+
+  const chunks = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += BASE64_CHUNK_SIZE) {
+    const slice = bytes.subarray(offset, Math.min(offset + BASE64_CHUNK_SIZE, bytes.byteLength));
+    chunks.push(String.fromCharCode.apply(null, slice));
+  }
+  return btoa(chunks.join(''));
+}
+
+/**
+ * Decode a base64 string into a Uint8Array safely.
+ *
+ * @param {string} base64
+ * @returns {Uint8Array}
+ */
+function base64ToUint8Array(base64) {
+  const binary = atob(String(base64 || '').replace(/\s+/g, ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Decode a base64-encoded UTF-8 string (preserving Cyrillic and non-ASCII characters).
+ *
+ * @param {string} base64
+ * @returns {string}
+ */
+function base64ToUtf8(base64) {
+  return new TextDecoder('utf-8', { fatal: false }).decode(base64ToUint8Array(base64));
+}
+
+/**
+ * Parse a `data:` URL into `{ mimeType, isBase64, payload }`.
+ * Handles arbitrary parameters (e.g. `;utf8,`, `;charset=utf-8;base64,`) without
+ * catastrophic regex backtracking on large base64 strings.
+ *
+ * @param {string} dataUrl
+ * @returns {{ mimeType: string, isBase64: boolean, payload: string } | null}
+ */
+function parseDataUrl(dataUrl) {
+  if (typeof dataUrl !== 'string') return null;
+  const trimmed = dataUrl.trim();
+  if (!trimmed.toLowerCase().startsWith('data:')) return null;
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx === -1) return null;
+
+  const header = trimmed.slice(5, commaIdx);
+  const payload = trimmed.slice(commaIdx + 1);
+  const tokens = header
+    .split(';')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const isBase64 = tokens.some((t) => t.toLowerCase() === 'base64');
+  const mimeToken = tokens.find((t) => t.includes('/')) || 'application/octet-stream';
+
+  return {
+    mimeType: normalizeMimeType(mimeToken),
+    isBase64,
+    payload,
+  };
+}
+
+/**
+ * Normalize a MIME type header value (strip parameters, lowercase, map image/jpg -> image/jpeg).
+ *
+ * @param {string} rawMime
+ * @returns {string}
+ */
+function normalizeMimeType(rawMime) {
+  const base = String(rawMime || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (base === 'image/jpg' || base === 'image/pjpeg') {
+    return 'image/jpeg';
+  }
+  if (base === 'image/x-png') {
+    return 'image/png';
+  }
+  return base;
+}
+
+/**
+ * Sniff common image MIME types from magic bytes and/or URL extension when HTTP headers are generic.
+ *
+ * @param {Uint8Array} bytes
+ * @param {string} [url]
+ * @returns {string}
+ */
+function sniffImageMimeType(bytes, url = '') {
+  if (bytes && bytes.length >= 12) {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return 'image/png';
+    }
+    // JPEG: FF D8 FF
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return 'image/jpeg';
+    }
+    // WEBP: "RIFF"...."WEBP"
+    if (
+      bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+    ) {
+      return 'image/webp';
+    }
+    // GIF: "GIF87a" / "GIF89a"
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+      return 'image/gif';
+    }
+    // BMP: "BM"
+    if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+      return 'image/bmp';
+    }
+  }
+
+  // Check for text-based SVG signature
+  if (bytes && bytes.length >= 4) {
+    try {
+      const head = new TextDecoder('utf-8', { fatal: false })
+        .decode(bytes.subarray(0, Math.min(bytes.length, 512)))
+        .trimStart();
+      if (/^<svg[\s>]/i.test(head) || (/^<\?xml/i.test(head) && /<svg[\s>]/i.test(head))) {
+        return 'image/svg+xml';
+      }
+    } catch {
+      // Ignore decode failure
+    }
+  }
+
+  // Extension fallback
+  const cleanUrl = String(url || '').split(/[?#]/)[0].toLowerCase();
+  if (cleanUrl.endsWith('.png')) return 'image/png';
+  if (cleanUrl.endsWith('.jpg') || cleanUrl.endsWith('.jpeg')) return 'image/jpeg';
+  if (cleanUrl.endsWith('.webp')) return 'image/webp';
+  if (cleanUrl.endsWith('.heic')) return 'image/heic';
+  if (cleanUrl.endsWith('.heif')) return 'image/heif';
+  if (cleanUrl.endsWith('.svg')) return 'image/svg+xml';
+  if (cleanUrl.endsWith('.gif')) return 'image/gif';
+
+  return '';
+}
+
+/**
+ * Attempt to transcode a non-Gemini raster format (e.g. GIF/BMP/AVIF) to PNG
+ * using OffscreenCanvas in the Service Worker when available.
+ *
+ * @param {ArrayBuffer} buffer
+ * @param {string} mimeType
+ * @returns {Promise<{ mimeType: string, base64: string } | null>}
+ */
+async function tryTranscodeRasterToPng(buffer, mimeType) {
+  if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas !== 'function') {
+    return null;
+  }
+  try {
+    const blob = new Blob([buffer], { type: mimeType });
+    const bitmap = await createImageBitmap(blob);
+    try {
+      const maxDim = 1400;
+      const scale = Math.min(1, maxDim / Math.max(1, bitmap.width), maxDim / Math.max(1, bitmap.height));
+      const width = Math.max(1, Math.round(bitmap.width * scale));
+      const height = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = new OffscreenCanvas(width, height);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(bitmap, 0, 0, width, height);
+      const pngBlob = await canvas.convertToBlob({ type: 'image/png' });
+      const pngBuffer = await pngBlob.arrayBuffer();
+      return {
+        mimeType: 'image/png',
+        base64: arrayBufferToBase64(pngBuffer),
+      };
+    } finally {
+      if (typeof bitmap.close === 'function') {
+        bitmap.close();
+      }
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely prepare an SVG string for text inclusion rather than crashing Gemini `inlineData`.
+ * Returns a concise safe text snippet if within limits, or null if skipped.
+ *
+ * @param {string} svgText
+ * @param {string} mediaId
+ * @returns {string | null}
+ */
+function prepareSafeSvgText(svgText, mediaId) {
+  const trimmed = String(svgText || '').trim();
+  if (!trimmed || !/<svg[\s>]/i.test(trimmed)) {
+    console.warn(`[YaKlass QA] Skipping invalid SVG content for ${mediaId}.`);
+    return null;
+  }
+
+  // Strip embedded scripts or huge base64 href blobs to keep tokens clean and safe
+  const cleaned = trimmed
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length <= MAX_INLINE_SVG_TEXT_CHARS) {
+    return cleaned;
+  }
+
+  console.warn(
+    `[YaKlass QA] SVG ${mediaId} is too large (${cleaned.length} chars) for inline text; skipping image rather than failing request.`
+  );
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// CORS-Safe Media Resolver
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch a URL with an abort timeout.
+ *
+ * @param {string} url
+ * @param {RequestInit} init
+ * @param {number} timeoutMs
+ * @returns {Promise<Response>}
+ */
+async function fetchWithTimeout(url, init, timeoutMs) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * Resolve a single media item from `payload.mediaItems` into either:
+ * - `{ kind: 'inlineData', id, marker, alt, mimeType, base64 }`
+ * - `{ kind: 'svgText', id, marker, alt, svgText }`
+ * - `{ kind: 'skipped', id, marker, alt, reason }`
+ *
+ * Supports both `{ base64, mimeType }` and `extractor.js`'s `{ type: 'base64', data, mimeType, dataUrl }`,
+ * as well as `{ type: 'url', url }` fetched from the extension background worker to bypass page CORS.
+ *
+ * @param {Record<string, unknown>} item
+ * @param {number} index
+ * @returns {Promise<Record<string, unknown>>}
+ */
+async function resolveSingleMediaItem(item, index) {
+  const id = String((item && item.id) || `image_${index}`);
+  const marker = String((item && item.marker) || `[IMAGE: ${id}]`);
+  const alt = typeof item?.alt === 'string' ? item.alt.trim() : '';
+
+  if (!item || typeof item !== 'object') {
+    return { kind: 'skipped', id, marker, alt, reason: 'Invalid media item' };
+  }
+
+  if (item.type === 'svg_error' || item.type === 'canvas_error') {
+    if (item.type === 'svg_error' && typeof item.svgText === 'string' && item.svgText.trim()) {
+      const safeSvg = prepareSafeSvgText(item.svgText, id);
+      if (safeSvg) {
+        console.warn(`[YaKlass QA] Using SVG markup fallback for ${id} after rasterization error: ${item.error || item.type}`);
+        return { kind: 'svgText', id, marker, alt, svgText: safeSvg };
+      }
+    }
+    console.warn(`[YaKlass QA] Skipping ${id} due to extraction error: ${item.error || item.type}`);
+    return { kind: 'skipped', id, marker, alt, reason: String(item.error || item.type) };
+  }
+
+  // Case 1: Item already provides base64 payload (`item.base64`, `item.data`, or `item.dataUrl`)
+  let existingBase64 =
+    typeof item.base64 === 'string' && item.base64.trim()
+      ? item.base64.trim()
+      : typeof item.data === 'string' && item.data.trim()
+        ? item.data.trim()
+        : '';
+  let existingMime = normalizeMimeType(item.mimeType || '');
+
+  if (!existingBase64 && typeof item.dataUrl === 'string' && item.dataUrl.startsWith('data:')) {
+    const parsed = parseDataUrl(item.dataUrl);
+    if (parsed && parsed.isBase64 && parsed.payload) {
+      existingBase64 = parsed.payload;
+      existingMime = existingMime || parsed.mimeType;
+    }
+  }
+
+  // Also handle non-base64 or base64 data: URLs passed under `{ type: 'url', url: 'data:...' }`
+  if (!existingBase64 && typeof item.url === 'string' && /^data:/i.test(item.url.trim())) {
+    const parsed = parseDataUrl(item.url);
+    if (parsed) {
+      if (parsed.mimeType === 'image/svg+xml') {
+        try {
+          const decodedSvg = parsed.isBase64
+            ? base64ToUtf8(parsed.payload)
+            : decodeURIComponent(parsed.payload);
+          const safeSvg = prepareSafeSvgText(decodedSvg, id);
+          if (safeSvg) {
+            return { kind: 'svgText', id, marker, alt, svgText: safeSvg };
+          }
+        } catch (err) {
+          console.warn(`[YaKlass QA] Failed to decode SVG data URL for ${id}:`, err);
+        }
+        return { kind: 'skipped', id, marker, alt, reason: 'Unsupported SVG data URL' };
+      }
+      if (parsed.isBase64 && parsed.payload) {
+        existingBase64 = parsed.payload;
+        existingMime = parsed.mimeType;
+      }
+    }
+  }
+
+  if (existingBase64 && existingMime) {
+    if (existingMime === 'image/svg+xml') {
+      try {
+        const safeSvg = prepareSafeSvgText(base64ToUtf8(existingBase64), id);
+        if (safeSvg) {
+          return { kind: 'svgText', id, marker, alt, svgText: safeSvg };
+        }
+      } catch (err) {
+        console.warn(`[YaKlass QA] Failed to decode base64 SVG for ${id}:`, err);
+      }
+      return { kind: 'skipped', id, marker, alt, reason: 'SVG inlineData not supported' };
+    }
+
+    if (SUPPORTED_INLINE_IMAGE_MIMES.has(existingMime)) {
+      return {
+        kind: 'inlineData',
+        id,
+        marker,
+        alt,
+        mimeType: existingMime,
+        base64: existingBase64,
+      };
+    }
+
+    // Attempt PNG transcoding for unsupported inline raster formats (e.g. data:image/gif;base64,...)
+    if (existingMime.startsWith('image/')) {
+      try {
+        const bytes = base64ToUint8Array(existingBase64);
+        if (bytes.byteLength > 0 && bytes.byteLength <= MAX_IMAGE_BYTES) {
+          const transcoded = await tryTranscodeRasterToPng(bytes.buffer, existingMime);
+          if (transcoded && transcoded.base64) {
+            return {
+              kind: 'inlineData',
+              id,
+              marker,
+              alt,
+              mimeType: transcoded.mimeType,
+              base64: transcoded.base64,
+            };
+          }
+        }
+      } catch {
+        // Fall through to skip
+      }
+    }
+
+    console.warn(`[YaKlass QA] Skipping ${id} with unsupported inline MIME type "${existingMime}".`);
+    return { kind: 'skipped', id, marker, alt, reason: `Unsupported MIME type: ${existingMime}` };
+  }
+
+  // Case 2: Remote URL — fetch from Service Worker to bypass page CORS restrictions
+  if (item.type === 'url' || (typeof item.url === 'string' && item.url.trim())) {
+    const rawUrl = String(item.url || '').trim();
+    if (!/^https?:\/\//i.test(rawUrl)) {
+      console.warn(`[YaKlass QA] Skipping ${id}: unsupported URL scheme "${rawUrl.slice(0, 32)}".`);
+      return { kind: 'skipped', id, marker, alt, reason: 'Unsupported URL scheme' };
+    }
+
+    try {
+      const response = await fetchWithTimeout(
+        rawUrl,
+        {
+          method: 'GET',
+          credentials: 'include',
+          cache: 'force-cache',
+        },
+        IMAGE_FETCH_TIMEOUT_MS
+      );
+
+      if (!response.ok) {
+        console.warn(`[YaKlass QA] Image fetch failed for ${id} (${rawUrl}): HTTP ${response.status}`);
+        return { kind: 'skipped', id, marker, alt, reason: `HTTP ${response.status}` };
+      }
+
+      const contentLength = Number(response.headers.get('content-length') || '0');
+      if (Number.isFinite(contentLength) && contentLength > MAX_IMAGE_BYTES) {
+        console.warn(`[YaKlass QA] Skipping ${id}: image exceeds ${MAX_IMAGE_BYTES} bytes (${contentLength}).`);
+        return { kind: 'skipped', id, marker, alt, reason: 'Image exceeds maximum size limit' };
+      }
+
+      const buffer = await response.arrayBuffer();
+      if (buffer.byteLength === 0) {
+        console.warn(`[YaKlass QA] Skipping ${id}: empty response body.`);
+        return { kind: 'skipped', id, marker, alt, reason: 'Empty image response' };
+      }
+      if (buffer.byteLength > MAX_IMAGE_BYTES) {
+        console.warn(`[YaKlass QA] Skipping ${id}: downloaded image exceeds ${MAX_IMAGE_BYTES} bytes.`);
+        return { kind: 'skipped', id, marker, alt, reason: 'Image exceeds maximum size limit' };
+      }
+
+      const bytes = new Uint8Array(buffer);
+      let mimeType = normalizeMimeType(response.headers.get('content-type') || '');
+      if (!mimeType || mimeType === 'application/octet-stream' || mimeType === 'binary/octet-stream') {
+        mimeType = sniffImageMimeType(bytes, rawUrl);
+      }
+
+      // Handle SVG URLs safely (Gemini inlineData rejects image/svg+xml)
+      if (mimeType === 'image/svg+xml' || (!mimeType && sniffImageMimeType(bytes, rawUrl) === 'image/svg+xml')) {
+        console.warn(`[YaKlass QA] Image ${id} returned image/svg+xml; passing safe text or skipping.`);
+        const svgRaw = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+        const safeSvg = prepareSafeSvgText(svgRaw, id);
+        if (safeSvg) {
+          return { kind: 'svgText', id, marker, alt, svgText: safeSvg };
+        }
+        return { kind: 'skipped', id, marker, alt, reason: 'SVG skipped' };
+      }
+
+      if (SUPPORTED_INLINE_IMAGE_MIMES.has(mimeType)) {
+        return {
+          kind: 'inlineData',
+          id,
+          marker,
+          alt,
+          mimeType,
+          base64: arrayBufferToBase64(bytes),
+        };
+      }
+
+      // Attempt PNG transcoding for other raster image formats (e.g. GIF, BMP, AVIF)
+      if (mimeType.startsWith('image/')) {
+        const transcoded = await tryTranscodeRasterToPng(buffer, mimeType);
+        if (transcoded && transcoded.base64) {
+          return {
+            kind: 'inlineData',
+            id,
+            marker,
+            alt,
+            mimeType: transcoded.mimeType,
+            base64: transcoded.base64,
+          };
+        }
+      }
+
+      console.warn(`[YaKlass QA] Skipping ${id}: unsupported fetched MIME type "${mimeType || 'unknown'}".`);
+      return { kind: 'skipped', id, marker, alt, reason: `Unsupported MIME type: ${mimeType || 'unknown'}` };
+    } catch (err) {
+      const reason = err && err.name === 'AbortError' ? 'Image fetch timed out' : err?.message || 'Image fetch failed';
+      console.warn(`[YaKlass QA] Skipping ${id} (${rawUrl}): ${reason}`);
+      return { kind: 'skipped', id, marker, alt, reason };
+    }
+  }
+
+  return { kind: 'skipped', id, marker, alt, reason: 'No usable image data or URL' };
+}
+
+/**
+ * Resolve `payload.mediaItems` concurrently while preserving DOM order and capping
+ * total `inlineData` image parts at `MAX_IMAGE_PARTS`.
+ *
+ * @param {Array<Record<string, unknown>>} mediaItems
+ * @param {number} [maxImages]
+ * @returns {Promise<{ resolvedParts: Array<Record<string, unknown>>, summary: Array<Record<string, unknown>> }>}
+ */
+export async function resolveMediaItems(mediaItems, maxImages = MAX_IMAGE_PARTS) {
+  if (!Array.isArray(mediaItems) || mediaItems.length === 0) {
+    return { resolvedParts: [], summary: [] };
+  }
+
+  const cap = Number.isFinite(Number(maxImages))
+    ? Math.max(0, Math.floor(Number(maxImages)))
+    : MAX_IMAGE_PARTS;
+  const settled = await Promise.all(
+    mediaItems.map((item, idx) =>
+      resolveSingleMediaItem(item, idx).catch((err) => ({
+        kind: 'skipped',
+        id: String((item && item.id) || `image_${idx}`),
+        marker: String((item && item.marker) || `[IMAGE: image_${idx}]`),
+        alt: typeof item?.alt === 'string' ? item.alt.trim() : '',
+        reason: err && err.message ? err.message : 'Unexpected image resolution error',
+      }))
+    )
+  );
+
+  const resolvedParts = [];
+  const summary = [];
+  let inlineImageCount = 0;
+
+  for (const result of settled) {
+    if (result.kind === 'inlineData') {
+      if (inlineImageCount < cap) {
+        inlineImageCount++;
+        resolvedParts.push(result);
+        summary.push({
+          id: result.id,
+          marker: result.marker,
+          alt: result.alt,
+          status: 'attached',
+          mimeType: result.mimeType,
+        });
+      } else {
+        console.warn(`[YaKlass QA] Image cap (${cap}) reached; skipping ${result.id}.`);
+        summary.push({
+          id: result.id,
+          marker: result.marker,
+          alt: result.alt,
+          status: 'skipped_cap',
+        });
+      }
+    } else if (result.kind === 'svgText') {
+      resolvedParts.push(result);
+      summary.push({
+        id: result.id,
+        marker: result.marker,
+        alt: result.alt,
+        status: 'attached_svg_text',
+      });
+    } else {
+      summary.push({
+        id: result.id,
+        marker: result.marker,
+        alt: result.alt,
+        status: 'unavailable',
+        reason: result.reason,
+      });
+    }
+  }
+
+  return { resolvedParts, summary };
+}
+
+// ---------------------------------------------------------------------------
+// Prompt Construction & Response Normalization
+// ---------------------------------------------------------------------------
+
+/**
+ * Extract resolved raster images from `resolveMediaItems()` into the provider
+ * contract `{ label, mimeType, base64 }[]`.
+ *
+ * @param {{ resolvedParts?: Array<Record<string, any>> } | null | undefined} mediaResult
+ * @returns {Array<{ label: string, mimeType: string, base64: string }>}
+ */
+export function extractResolvedImages(mediaResult) {
+  if (!mediaResult || !Array.isArray(mediaResult.resolvedParts)) {
+    return [];
+  }
+  const images = [];
+  for (const part of mediaResult.resolvedParts) {
+    if (part && part.kind === 'inlineData' && part.mimeType && part.base64) {
+      const label = part.alt
+        ? `Media ${part.marker} (id: ${part.id}, alt: "${part.alt}"):`
+        : `Media ${part.marker} (id: ${part.id}):`;
+      images.push({
+        label,
+        mimeType: part.mimeType,
+        base64: part.base64,
+      });
+    }
+  }
+  return images;
+}
+
+/**
+ * Build the structured user prompt text for any LLM provider, including
+ * `attachedMedia` metadata and any safe inline SVG text fallbacks.
+ *
+ * @param {Record<string, unknown>} payload
+ * @param {{ resolvedParts?: Array<Record<string, any>>, summary?: Array<Record<string, any>> } | null | undefined} mediaResult
+ * @returns {string}
+ */
+export function buildUserPromptText(payload, mediaResult) {
+  const structuredTask = {
+    pageTitle: typeof payload.pageTitle === 'string' ? payload.pageTitle : '',
+    promptText: typeof payload.promptText === 'string' ? payload.promptText : '',
+    fields: Array.isArray(payload.fields) ? payload.fields : [],
+    dragItems: Array.isArray(payload.dragItems) ? payload.dragItems : [],
+    dropZones: Array.isArray(payload.dropZones) ? payload.dropZones : [],
+  };
+
+  if (mediaResult && Array.isArray(mediaResult.summary) && mediaResult.summary.length > 0) {
+    structuredTask.attachedMedia = mediaResult.summary;
+  }
+
+  const sections = [
+    'Analyze the following extracted interactive exercise and return ONLY JSON matching the schema.',
+    'Any [IMAGE: image_N] markers in the text, fields, or dragItems correspond to the labeled media parts attached below.',
+    '',
+    JSON.stringify(structuredTask, null, 2),
+  ];
+
+  if (mediaResult && Array.isArray(mediaResult.resolvedParts)) {
+    for (const part of mediaResult.resolvedParts) {
+      if (part && part.kind === 'svgText' && part.svgText) {
+        const labelPrefix = part.alt
+          ? `Media ${part.marker} (id: ${part.id}, alt: "${part.alt}"):`
+          : `Media ${part.marker} (id: ${part.id}):`;
+        sections.push('', `${labelPrefix}\nSVG markup:\n${part.svgText}`);
+      }
+    }
+  }
+
+  return sections.join('\n');
+}
+
+/**
+ * Normalize a parsed LLM JSON response into the canonical exercise answer contract.
+ *
+ * @param {Record<string, any>} parsed
+ * @returns {{ answers: any[], dragActions: any[], reorderActions: any[], explanation: string }}
+ */
+function normalizeAnalysisPayload(parsed) {
+  const src = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  return {
+    answers: Array.isArray(src.answers) ? src.answers : [],
+    dragActions: Array.isArray(src.dragActions) ? src.dragActions : [],
+    reorderActions: Array.isArray(src.reorderActions) ? src.reorderActions : [],
+    explanation: typeof src.explanation === 'string' ? src.explanation : '',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Real-Time Atomic Budget & Cost Tracking
+// ---------------------------------------------------------------------------
+
+function normalizeBudgetRecord(raw) {
+  return normalizeBudget(raw);
+}
+
+function computeTotalTokens(usageMetadata) {
+  if (!usageMetadata || typeof usageMetadata !== 'object') {
+    return 0;
+  }
+  const reportedTotal = Number(usageMetadata.totalTokenCount);
+  if (Number.isFinite(reportedTotal) && reportedTotal > 0) {
+    return Math.floor(reportedTotal);
+  }
+  const prompt = Math.max(0, Number(usageMetadata.promptTokenCount) || 0);
+  const candidates = Math.max(0, Number(usageMetadata.candidatesTokenCount) || 0);
+  const thoughts = Math.max(0, Number(usageMetadata.thoughtsTokenCount) || 0);
+  return Math.floor(prompt + candidates + thoughts);
+}
+
+function formatCostForLog(cost) {
+  const num = Number(cost);
+  if (!Number.isFinite(num) || num <= 0) {
+    return '0.0000';
+  }
+  return num < 0.0001 ? num.toFixed(6) : num.toFixed(4);
+}
+
+/**
+ * Atomically read, update, and persist `qaBudget` in `chrome.storage.local`.
+ * Calculates cost using `profilePricing` first (falling back to `qaCustomPricing` / `MODEL_PRICING`
+ * via `pricing.js`), subtracts `cost` from `remaining` (clamped >= 0), increments `totalSpent`
+ * and `requestCount`, and updates `lastCost`.
+ *
+ * @param {string} model
+ * @param {Record<string, number> | null | undefined} usageMetadata
+ * @param {Record<string, { input?: number | null, output?: number | null }> | null | undefined} [customPricing]
+ * @param {{ input?: number | null, output?: number | null } | null | undefined} [profilePricing]
+ * @returns {Promise<{ cost: number, unknownPricing: boolean, remaining: number, totalBudget: number, totalSpent: number, totalTokens: number, requestCount: number }>}
+ */
+export function updateBudgetAfterRequest(
+  model,
+  usageMetadata,
+  customPricing = undefined,
+  profilePricing = null
+) {
+  const totalTokens = computeTotalTokens(usageMetadata);
+
+  const runUpdate = async () => {
+    const keysToFetch =
+      customPricing === undefined
+        ? [STORAGE_KEYS.BUDGET, STORAGE_KEYS.CUSTOM_PRICING]
+        : [STORAGE_KEYS.BUDGET];
+    const stored = (await chrome.storage.local.get(keysToFetch)) || {};
+    const effectiveCustomPricing =
+      customPricing === undefined ? stored[STORAGE_KEYS.CUSTOM_PRICING] : customPricing;
+
+    const cost = calculateProfileRequestCost(
+      model,
+      usageMetadata,
+      profilePricing,
+      effectiveCustomPricing
+    );
+    const unknownPricing =
+      getEffectiveProfilePricing(model, profilePricing, effectiveCustomPricing) === null;
+    const current = normalizeBudgetRecord(stored[STORAGE_KEYS.BUDGET]);
+
+    const nextRemaining = Math.max(0, current.remaining - cost);
+    const nextTotalSpent = current.totalSpent + cost;
+
+    const updated = {
+      remaining: nextRemaining,
+      totalBudget: current.totalBudget,
+      totalSpent: nextTotalSpent,
+      totalBudgetUsd: current.totalBudget,
+      totalSpentUsd: nextTotalSpent,
+      requestCount: current.requestCount + 1,
+      lastCost: cost,
+      lastRequestCostUsd: cost,
+      lastRequestUnknownPricing: unknownPricing,
+    };
+
+    await chrome.storage.local.set({ [STORAGE_KEYS.BUDGET]: updated });
+
+    return {
+      cost,
+      unknownPricing,
+      remaining: updated.remaining,
+      totalBudget: updated.totalBudget,
+      totalSpent: updated.totalSpent,
+      totalTokens,
+      requestCount: updated.requestCount,
+    };
+  };
+
+  // Serialize updates through the promise chain to prevent concurrent read-modify-write races
+  const next = budgetUpdateChain.then(runUpdate, runUpdate);
+  budgetUpdateChain = next.catch(() => {});
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// Routing Metadata & Failover Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Return enabled profiles that have a non-empty API key, preserving `profiles` order.
+ *
+ * @param {Array<Record<string, any>>} profiles
+ * @returns {Array<Record<string, any>>}
+ */
+function getEnabledConfiguredProfiles(profiles) {
+  if (!Array.isArray(profiles)) {
+    return [];
+  }
+  return profiles.filter(
+    (p) => p && p.enabled === true && typeof p.apiKey === 'string' && p.apiKey.trim().length > 0
+  );
+}
+
+/**
+ * Build the wrapped candidate order starting at `activeProfileId` and wrapping around `profiles`,
+ * filtered to enabled profiles with a non-empty API key.
+ *
+ * @param {Array<Record<string, any>>} profiles
+ * @param {string} activeProfileId
+ * @returns {Array<Record<string, any>>}
+ */
+function buildWrappedEnabledCandidates(profiles, activeProfileId) {
+  if (!Array.isArray(profiles) || profiles.length === 0) {
+    return [];
+  }
+  const startIdx = profiles.findIndex((p) => p && p.id === activeProfileId);
+  const pivot = startIdx >= 0 ? startIdx : 0;
+  const wrapped = [...profiles.slice(pivot), ...profiles.slice(0, pivot)];
+  return getEnabledConfiguredProfiles(wrapped);
+}
+
+/**
+ * Construct `routeMeta` describing the active provider and any failover switches.
+ *
+ * @param {Array<Record<string, any>>} profiles
+ * @param {Record<string, any> | null | undefined} activeProfile
+ * @param {Array<{ from: string, to: string, reason: string }>} [switches]
+ * @returns {{
+ *   activeProfileId: string,
+ *   activeName: string,
+ *   activeModel: string,
+ *   providerType: string,
+ *   activeIndex: number,
+ *   totalEnabled: number,
+ *   switches: Array<{ from: string, to: string, reason: string }>,
+ * }}
+ */
+function buildRouteMeta(profiles, activeProfile, switches = []) {
+  const enabledList = getEnabledConfiguredProfiles(profiles);
+  const totalEnabled = enabledList.length;
+  const activeId = activeProfile && activeProfile.id ? activeProfile.id : '';
+  const activeIndex = activeId ? enabledList.findIndex((item) => item.id === activeId) : -1;
+
+  return {
+    activeProfileId: activeId,
+    activeName: activeProfile && activeProfile.name ? activeProfile.name : '',
+    activeModel: activeProfile && activeProfile.model ? activeProfile.model : '',
+    providerType: activeProfile && activeProfile.providerType ? activeProfile.providerType : '',
+    activeIndex,
+    totalEnabled,
+    switches,
+  };
+}
+
+/**
+ * Classify a non-429 / non-401 / non-403 provider failure into a short reason label.
+ *
+ * @param {number} httpStatus
+ * @param {string} errorMessage
+ * @returns {string}
+ */
+function classifyGeneralFailureReason(httpStatus, errorMessage) {
+  if (httpStatus >= 400) {
+    return `HTTP ${httpStatus}`;
+  }
+  if (httpStatus === 200) {
+    return /json/i.test(errorMessage || '') ? 'JSON parse error' : 'Invalid response';
+  }
+  if (/timed?\s*out/i.test(errorMessage || '')) {
+    return 'Timeout';
+  }
+  return 'Network error';
+}
+
+// ---------------------------------------------------------------------------
+// Main Vision-Aware Multi-Provider Analysis Orchestrator
+// ---------------------------------------------------------------------------
+
+/**
+ * Execute the full multi-provider analysis pipeline for a `RUN_ANALYSIS` message payload.
+ *
+ * @param {Record<string, unknown>} payload
+ * @returns {Promise<
+ *   | {
+ *       ok: true,
+ *       data: { answers: any[], dragActions: any[], reorderActions: any[], explanation: string },
+ *       usage: { cost: number, unknownPricing: boolean, remaining: number, totalBudget: number, totalSpent: number, totalTokens: number, requestCount: number },
+ *       routeMeta: { activeProfileId: string, activeName: string, activeModel: string, providerType: string, activeIndex: number, totalEnabled: number, switches: Array<{ from: string, to: string, reason: string }> }
+ *     }
+ *   | {
+ *       ok: false,
+ *       error: string,
+ *       details: string,
+ *       routeMeta: { activeProfileId: string, activeName: string, activeModel: string, providerType: string, activeIndex: number, totalEnabled: number, switches: Array<{ from: string, to: string, reason: string }> }
+ *     }
+ * >}
+ */
+export async function handleRunAnalysis(payload) {
+  const switches = [];
+  let storeSnapshot = { profiles: [], activeProfileId: '' };
+
+  try {
+    if (!payload || typeof payload !== 'object') {
+      return {
+        ok: false,
+        error: 'Missing or invalid exercise payload for analysis.',
+        details: '',
+        routeMeta: buildRouteMeta([], null, switches),
+      };
+    }
+
+    // 1. Load & migrate multi-provider profiles from chrome.storage.local
+    storeSnapshot = await ensureProfilesLoaded();
+    const enabledWrapped = buildWrappedEnabledCandidates(
+      storeSnapshot.profiles,
+      storeSnapshot.activeProfileId
+    );
+
+    if (enabledWrapped.length === 0) {
+      const noProviderMsg =
+        'No enabled provider profile with an API key is configured. Open the YaKlass QA Assistant popup to add or enable a provider.';
+      await appendLog('error', noProviderMsg);
+      const fallbackActive =
+        storeSnapshot.profiles.find((p) => p.id === storeSnapshot.activeProfileId) || null;
+      return {
+        ok: false,
+        error: noProviderMsg,
+        details: '',
+        routeMeta: buildRouteMeta(storeSnapshot.profiles, fallbackActive, switches),
+      };
+    }
+
+    // 2. Resolve media items safely (CORS-bypassing fetch in Service Worker)
+    const mediaResult = await resolveMediaItems(payload.mediaItems, MAX_IMAGE_PARTS);
+    const resolvedImages = extractResolvedImages(mediaResult);
+    const hasImages = resolvedImages.length > 0;
+    const userPromptText = buildUserPromptText(payload, mediaResult);
+
+    // 3. Vision-aware candidate filtering
+    const hasAnyVisionProvider = enabledWrapped.some((p) => p.supportsVision !== false);
+    const sendImages = hasImages && hasAnyVisionProvider;
+
+    if (hasImages && !hasAnyVisionProvider) {
+      await appendLog(
+        'warn',
+        `No vision-capable provider is enabled; falling back to text-only mode (omitting ${resolvedImages.length} image(s)).`
+      );
+    }
+
+    const visionEligible = sendImages
+      ? enabledWrapped.filter((p) => p.supportsVision !== false)
+      : enabledWrapped;
+
+    // 4. Health & cooldown filtering (skip invalid / active cooldown unless no healthy candidates exist)
+    const now = Date.now();
+    const healthyCandidates = visionEligible.filter(
+      (p) => p.status !== 'invalid' && !(p.cooldownUntil > now)
+    );
+    const hasHealthy = healthyCandidates.length > 0;
+
+    let attemptList;
+    if (hasHealthy) {
+      attemptList = healthyCandidates;
+    } else {
+      // Fallback: try cooldown profiles first (wrapping order), then invalid profiles
+      const cooldownCandidates = visionEligible.filter((p) => p.status !== 'invalid');
+      const invalidCandidates = visionEligible.filter((p) => p.status === 'invalid');
+      attemptList = [...cooldownCandidates, ...invalidCandidates];
+      await appendLog(
+        'warn',
+        'All eligible providers are currently in cooldown or marked invalid; attempting fallback candidates.'
+      );
+    }
+
+    // Track skipped profiles in `enabledWrapped` so skip logs appear in natural traversal order
+    const loggedSkippedIds = new Set();
+    const attemptIdSet = new Set(attemptList.map((p) => p.id));
+
+    const logSkippedBefore = async (targetProfileId) => {
+      for (const cand of enabledWrapped) {
+        if (targetProfileId && cand.id === targetProfileId) {
+          break;
+        }
+        if (attemptIdSet.has(cand.id) || loggedSkippedIds.has(cand.id)) {
+          continue;
+        }
+        loggedSkippedIds.add(cand.id);
+        if (sendImages && cand.supportsVision === false) {
+          await appendLog(
+            'warn',
+            `Skipped ${cand.name} (text-only) because task contains ${resolvedImages.length} image(s)`
+          );
+        } else if (hasHealthy && cand.status === 'invalid') {
+          await appendLog(
+            'info',
+            `Skipped ${formatProfileLogTag(cand)} because key status is invalid`
+          );
+        } else if (hasHealthy && cand.cooldownUntil > now) {
+          const secsLeft = Math.max(1, Math.ceil((cand.cooldownUntil - now) / 1000));
+          await appendLog(
+            'info',
+            `Skipped ${formatProfileLogTag(cand)} (in cooldown for ${secsLeft}s)`
+          );
+        }
+      }
+    };
+
+    // 5. Execute failover loop across ordered candidates
+    let lastErrorMessage = '';
+    let lastRawError = '';
+    let lastAttemptedProfile = null;
+
+    for (let i = 0; i < attemptList.length; i++) {
+      const p = attemptList[i];
+      const nextCandidate = attemptList[i + 1] || null;
+      const nextCandidateName = nextCandidate
+        ? `${nextCandidate.name} (${nextCandidate.model})`
+        : 'none';
+      const profileTag = formatProfileLogTag(p);
+
+      await logSkippedBefore(p.id);
+      await appendLog('info', `Requesting ${profileTag}...`);
+
+      lastAttemptedProfile = p;
+
+      let callResult;
+      try {
+        callResult = await callProviderModel({
+          profile: p,
+          systemInstruction: SYSTEM_INSTRUCTION,
+          userPromptText,
+          images: sendImages ? resolvedImages : [],
+          responseSchema: RESPONSE_SCHEMA,
+        });
+      } catch (err) {
+        const message =
+          err && err.message ? err.message : `Unexpected error calling ${p.name} (${p.model}).`;
+        callResult = {
+          ok: false,
+          httpStatus: 0,
+          retryAfterSec: null,
+          errorMessage: message,
+          rawError: err instanceof Error ? err.stack || err.message : String(err),
+        };
+      }
+
+      if (callResult && callResult.ok) {
+        const parsedData = normalizeAnalysisPayload(callResult.parsedJson);
+
+        // Persist working provider state and promote it to activeProfileId
+        const { store: updatedStore } = await mutateProfilesStore((store) => {
+          const target = store.profiles.find((item) => item.id === p.id);
+          if (target) {
+            target.status = 'ok';
+            target.cooldownUntil = 0;
+            target.lastError = '';
+            target.successCount = (target.successCount || 0) + 1;
+          }
+          store.activeProfileId = p.id;
+          return { changed: true };
+        });
+
+        const usage = await updateBudgetAfterRequest(
+          p.model,
+          callResult.usageMetadata,
+          undefined,
+          p.pricing
+        );
+
+        await appendLog(
+          'success',
+          `Solved via ${p.name} (${p.model}) • ${usage.totalTokens} tok • $${formatCostForLog(usage.cost)}`,
+          `Profile: ${profileTag}`
+        );
+
+        const activeRecord =
+          updatedStore.profiles.find((item) => item.id === p.id) || p;
+
+        return {
+          ok: true,
+          data: parsedData,
+          usage,
+          routeMeta: buildRouteMeta(updatedStore.profiles, activeRecord, switches),
+        };
+      }
+
+      // Failure handling & failover
+      const httpStatus = Number(callResult && callResult.httpStatus) || 0;
+      const retryAfterSec =
+        callResult && Number.isFinite(Number(callResult.retryAfterSec)) && Number(callResult.retryAfterSec) > 0
+          ? Math.ceil(Number(callResult.retryAfterSec))
+          : null;
+      const errorMessage =
+        (callResult && callResult.errorMessage) ||
+        `${p.name} (${p.model}) request failed${httpStatus ? ` (HTTP ${httpStatus})` : ''}.`;
+      const shortMsg = truncateText(redactSecrets(errorMessage), 240);
+      const rawErrorStr = redactSecrets(
+        stringifyErrorDetails(callResult && callResult.rawError, errorMessage)
+      );
+
+      lastErrorMessage = redactSecrets(errorMessage);
+      lastRawError = rawErrorStr;
+
+      if (httpStatus === 429) {
+        const waitSec = retryAfterSec || DEFAULT_COOLDOWN_SEC;
+        const cooldownUntil = Date.now() + waitSec * 1000;
+
+        await mutateProfilesStore((store) => {
+          const target = store.profiles.find((item) => item.id === p.id);
+          if (target) {
+            target.status = 'cooldown';
+            target.cooldownUntil = cooldownUntil;
+            target.errorCount = (target.errorCount || 0) + 1;
+            target.lastError = shortMsg;
+          }
+          return { changed: true };
+        });
+
+        if (nextCandidate) {
+          switches.push({
+            from: `${p.name} (${p.model})`,
+            to: nextCandidateName,
+            reason: 'HTTP 429',
+          });
+          await appendLog(
+            'warn',
+            `${profileTag} hit HTTP 429 -> switching to ${nextCandidateName}`,
+            rawErrorStr
+          );
+        } else {
+          await appendLog(
+            'warn',
+            `${profileTag} hit HTTP 429 (cooldown ${waitSec}s; no remaining backup providers)`,
+            rawErrorStr
+          );
+        }
+        continue;
+      }
+
+      if (httpStatus === 401 || httpStatus === 403) {
+        await mutateProfilesStore((store) => {
+          const target = store.profiles.find((item) => item.id === p.id);
+          if (target) {
+            target.status = 'invalid';
+            target.cooldownUntil = 0;
+            target.errorCount = (target.errorCount || 0) + 1;
+            target.lastError = shortMsg;
+          }
+          return { changed: true };
+        });
+
+        if (nextCandidate) {
+          switches.push({
+            from: `${p.name} (${p.model})`,
+            to: nextCandidateName,
+            reason: `HTTP ${httpStatus}`,
+          });
+          await appendLog(
+            'error',
+            `${profileTag} failed (HTTP ${httpStatus}) -> switching to ${nextCandidateName}`,
+            rawErrorStr
+          );
+        } else {
+          await appendLog(
+            'error',
+            `${profileTag} failed (HTTP ${httpStatus})`,
+            rawErrorStr
+          );
+        }
+        continue;
+      }
+
+      // HTTP 400 / 404 / 5xx / JSON parse error / network error:
+      // Do NOT mark key permanently invalid; record lastError, log error, and try next candidate.
+      await mutateProfilesStore((store) => {
+        const target = store.profiles.find((item) => item.id === p.id);
+        if (target) {
+          target.errorCount = (target.errorCount || 0) + 1;
+          target.lastError = shortMsg;
+        }
+        return { changed: true };
+      });
+
+      const reason = classifyGeneralFailureReason(httpStatus, errorMessage);
+      if (nextCandidate) {
+        switches.push({
+          from: `${p.name} (${p.model})`,
+          to: nextCandidateName,
+          reason,
+        });
+        await appendLog(
+          'error',
+          `${profileTag} failed (${reason}) -> switching to ${nextCandidateName}`,
+          rawErrorStr
+        );
+      } else {
+        await appendLog('error', `${profileTag} failed (${reason})`, rawErrorStr);
+      }
+    }
+
+    // Log any remaining skipped profiles (e.g. text-only profiles after the last vision candidate)
+    await logSkippedBefore(null);
+
+    const latestStore = await ensureProfilesLoaded();
+    const activeProfile =
+      latestStore.profiles.find((item) => item.id === latestStore.activeProfileId) ||
+      lastAttemptedProfile;
+
+    const readableSummary =
+      attemptList.length <= 1
+        ? lastErrorMessage || 'Provider request failed.'
+        : `All ${attemptList.length} provider(s) failed. Last error (${lastAttemptedProfile ? `${lastAttemptedProfile.name} / ${lastAttemptedProfile.model}` : 'unknown'}): ${lastErrorMessage}`;
+
+    return {
+      ok: false,
+      error: readableSummary,
+      details: lastRawError,
+      routeMeta: buildRouteMeta(latestStore.profiles, activeProfile, switches),
+    };
+  } catch (err) {
+    const errMsg = redactSecrets(
+      err && err.message ? err.message : 'Unexpected error during analysis.'
+    );
+    const errDetails = redactSecrets(stringifyErrorDetails(err, errMsg));
+    await appendLog('error', `Analysis pipeline error: ${errMsg}`, errDetails);
+    const fallbackActive =
+      storeSnapshot.profiles.find((p) => p.id === storeSnapshot.activeProfileId) || null;
+    return {
+      ok: false,
+      error: errMsg,
+      details: errDetails,
+      routeMeta: buildRouteMeta(storeSnapshot.profiles, fallbackActive, switches),
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Control Message Handlers
+// ---------------------------------------------------------------------------
+
+/**
+ * Force-switch `activeProfileId` to the requested profile, clearing its cooldown
+ * and resetting its status to `"idle"` so it can be used immediately.
+ *
+ * @param {string} profileId
+ * @returns {Promise<{ ok: true, profile: Record<string, any>, activeProfileId: string, routeMeta: Record<string, any> } | { ok: false, error: string }>}
+ */
+export async function handleSetActiveProfile(profileId) {
+  const targetId = typeof profileId === 'string' ? profileId.trim() : '';
+  if (!targetId) {
+    return { ok: false, error: 'Missing profileId for SET_ACTIVE_PROFILE.' };
+  }
+
+  const { store, value } = await mutateProfilesStore((s) => {
+    const target = s.profiles.find((p) => p.id === targetId);
+    if (!target) {
+      return { changed: false, value: null };
+    }
+    s.activeProfileId = target.id;
+    target.cooldownUntil = 0;
+    target.status = 'idle';
+    target.lastError = '';
+    return { changed: true, value: { ...target } };
+  });
+
+  if (!value) {
+    return { ok: false, error: `Profile "${targetId}" was not found.` };
+  }
+
+  await appendLog(
+    'info',
+    `Manual switch -> ${value.name} (${value.model})${value.apiKey ? ` (${maskApiKey(value.apiKey)})` : ''}`
+  );
+
+  return {
+    ok: true,
+    profile: value,
+    activeProfileId: value.id,
+    routeMeta: buildRouteMeta(store.profiles, value),
+  };
+}
+
+/**
+ * Cycle `activeProfileId` to the next enabled profile (wrapping around).
+ * Prefers enabled profiles with a configured API key; falls back to all enabled profiles.
+ *
+ * @returns {Promise<{ ok: true, profile: Record<string, any>, activeProfileId: string, routeMeta: Record<string, any> } | { ok: false, error: string }>}
+ */
+export async function handleNextActiveProfile() {
+  const { store, value } = await mutateProfilesStore((s) => {
+    const enabledConfigured = getEnabledConfiguredProfiles(s.profiles);
+    const pool =
+      enabledConfigured.length > 0
+        ? enabledConfigured
+        : s.profiles.filter((p) => p && p.enabled === true);
+
+    if (pool.length === 0) {
+      return { changed: false, value: null };
+    }
+
+    const currentIdx = pool.findIndex((p) => p.id === s.activeProfileId);
+    const nextIdx = currentIdx === -1 ? 0 : (currentIdx + 1) % pool.length;
+    const nextProfile = pool[nextIdx];
+
+    s.activeProfileId = nextProfile.id;
+    if (nextProfile.status === 'cooldown' || nextProfile.status === 'invalid') {
+      nextProfile.status = 'idle';
+      nextProfile.cooldownUntil = 0;
+      nextProfile.lastError = '';
+    }
+
+    return { changed: true, value: { ...nextProfile } };
+  });
+
+  if (!value) {
+    return { ok: false, error: 'No enabled provider profiles available.' };
+  }
+
+  await appendLog(
+    'info',
+    `Manual switch -> ${value.name} (${value.model})${value.apiKey ? ` (${maskApiKey(value.apiKey)})` : ''}`
+  );
+
+  return {
+    ok: true,
+    profile: value,
+    activeProfileId: value.id,
+    routeMeta: buildRouteMeta(store.profiles, value),
+  };
+}
+
+/**
+ * Fetch available model IDs for a provider via `fetchModelsForProvider(...)` and log errors if any.
+ *
+ * @param {string} providerType
+ * @param {string} apiKey
+ * @param {string} [baseUrl]
+ * @returns {Promise<{ ok: true, models: string[] } | { ok: false, error: string }>}
+ */
+export async function handleFetchProviderModels(providerType, apiKey, baseUrl = '') {
+  rememberApiKey(apiKey);
+  const preset = PROVIDER_PRESETS[providerType];
+  const providerName = preset ? preset.name : String(providerType || 'Provider');
+  const keyTag = apiKey ? ` (${maskApiKey(apiKey)})` : '';
+
+  const result = await fetchModelsForProvider(providerType, apiKey, baseUrl);
+  if (!result.ok) {
+    const safeError = redactSecrets(result.error, [apiKey]);
+    await appendLog(
+      'error',
+      `Failed to fetch models for ${providerName}${keyTag}: ${safeError}`,
+      safeError
+    );
+    return { ok: false, error: safeError };
+  }
+
+  await appendLog(
+    'info',
+    `Fetched ${result.models.length} model(s) for ${providerName}${keyTag}`
+  );
+  return result;
+}
+
+/**
+ * Reset `status = "idle"`, `cooldownUntil = 0`, and `lastError = ""` on all profiles.
+ *
+ * @returns {Promise<{ ok: true, profiles: Array<Record<string, any>>, activeProfileId: string }>}
+ */
+export async function handleResetProfileStatuses() {
+  const { store } = await mutateProfilesStore((s) => {
+    for (const p of s.profiles) {
+      p.status = 'idle';
+      p.cooldownUntil = 0;
+      p.lastError = '';
+    }
+    return { changed: true };
+  });
+
+  await appendLog(
+    'info',
+    `Reset statuses and cooldowns for ${store.profiles.length} provider profile(s).`
+  );
+
+  return {
+    ok: true,
+    profiles: store.profiles,
+    activeProfileId: store.activeProfileId,
+  };
+}
+
+/**
+ * Clear `qaLogs` in `chrome.storage.local`.
+ *
+ * @returns {Promise<{ ok: true }>}
+ */
+export async function handleClearLogs() {
+  return clearLogs();
+}
+
+// ---------------------------------------------------------------------------
+// Runtime Message Router
+// ---------------------------------------------------------------------------
+
+function dispatchRuntimeMessage(message) {
+  switch (message.type) {
+    case 'RUN_ANALYSIS':
+      return handleRunAnalysis(message.payload);
+    case 'SET_ACTIVE_PROFILE':
+      return handleSetActiveProfile(message.profileId);
+    case 'NEXT_ACTIVE_PROFILE':
+      return handleNextActiveProfile();
+    case 'FETCH_PROVIDER_MODELS':
+      return handleFetchProviderModels(message.providerType, message.apiKey, message.baseUrl);
+    case 'RESET_PROFILE_STATUSES':
+      return handleResetProfileStatuses();
+    case 'CLEAR_LOGS':
+      return handleClearLogs();
+    default:
+      return null;
+  }
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || typeof message.type !== 'string') {
+      return false;
+    }
+
+    const promise = dispatchRuntimeMessage(message);
+    if (!promise) {
+      return false;
+    }
+
+    promise
+      .then((result) => {
+        try {
+          sendResponse(result);
+        } catch {
+          // Tab or message channel closed before response arrived
+        }
+      })
+      .catch((err) => {
+        try {
+          sendResponse({
+            ok: false,
+            error: redactSecrets(
+              err && err.message ? err.message : 'Unhandled background worker error.'
+            ),
+          });
+        } catch {
+          // Tab or message channel closed before response arrived
+        }
+      });
+
+    return true;
+  });
+}
+
+export {
+  MODEL_PRICING,
+  PROVIDER_PRESETS,
+  STORAGE_KEYS,
+  calculateProfileRequestCost,
+  calculateRequestCost,
+  getActiveModelId,
+};

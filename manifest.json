@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "YaKlass QA Assistant",
+  "version": "0.1.0",
+  "description": "BYOK Gemini assistant for automated QA form-filling and accessibility verification on yaklass.ru.",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.yaklass.ru/*",
+    "https://generativelanguage.googleapis.com/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.yaklass.ru/*",
+        "https://yaklass.ru/*"
+      ],
+      "js": [
+        "page_guard.js"
+      ],
+      "css": [
+        "accessibility.css"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://*.yaklass.ru/*",
+        "https://yaklass.ru/*"
+      ],
+      "js": [
+        "text_normalizer.js",
+        "extractor.js",
+        "filler.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "YaKlass QA Assistant",
+    "default_popup": "popup.html"
+  }
+}
