@@ -1,0 +1,45 @@
+# Secrets & local configs
+.env
+.env.*
+*.key
+*.pem
+*keys*.txt
+*apikey*
+*secret*
+config.local.json
+profiles.json
+
+# Extension builds & archives
+*.crx
+*.xpi
+*.zip
+dist/
+build/
+out/
+
+# Logs & HTML debug dumps
+*.log
+npm-debug.log*
+debug-*.html
+task-dump*.html
+
+# Dependencies
+node_modules/
+
+# IDEs & editors
+.vscode/
+.idea/
+.cursor/
+.windsurf/
+*.swp
+*.swo
+*~
+
+# OS files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+.AppleDouble
+.LSOverride
