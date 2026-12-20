@@ -14,6 +14,8 @@
   const MIN_VECTOR_DIMENSION = 24;
   const MAX_SVG_STYLE_NODES = 2000;
   const IMG_LOAD_TIMEOUT_MS = 4000;
+  const MATHJAX_POLL_INTERVAL_MS = 150;
+  const MATHJAX_WAIT_TIMEOUT_MS = 4000;
 
   /**
    * Configurable priority list of selectors for locating the active task container
@@ -136,6 +138,8 @@
 
   const INTERACTIVE_QUERY = [
     'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"])',
+    'input.MathJax_Input',
+    'input.gxst-formula-textbox',
     'textarea',
     'select',
     '.ykl-select',
@@ -259,16 +263,109 @@
     return false;
   }
 
+  const MATHJAX_INPUT_SELECTOR = [
+    'input.MathJax_Input:not([type="hidden"])',
+    'input.gxst-formula-textbox:not([type="hidden"])',
+    'textarea.MathJax_Input',
+    'textarea.gxst-formula-textbox',
+    '.MathJax input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"])',
+    '.MathJax textarea',
+    '.MathJax_SVG input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"])',
+    '.MathJax_SVG textarea',
+    '.MathJax_Display input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"])',
+    '.MathJax_Display textarea',
+    '.gxst-formula-box-wrap input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"])',
+    '.gxst-formula-box-wrap textarea',
+  ].join(', ');
+
+  function isMathJaxFormulaInput(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
+    if (el.tagName === 'INPUT') {
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (
+        type === 'hidden' ||
+        type === 'submit' ||
+        type === 'button' ||
+        type === 'reset' ||
+        type === 'image'
+      ) {
+        return false;
+      }
+    }
+    if (safeMatches(el, '.MathJax_Input, .gxst-formula-textbox')) {
+      return true;
+    }
+    return Boolean(
+      safeClosest(
+        el,
+        '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display, .gxst-formula-box-wrap'
+      )
+    );
+  }
+
+  function hasActiveLayout() {
+    const ref = document.body || document.documentElement;
+    if (!ref || typeof ref.getBoundingClientRect !== 'function') return false;
+    const rect = ref.getBoundingClientRect();
+    return Boolean(rect && (rect.width > 0 || rect.height > 0));
+  }
+
+  /**
+   * Checks whether `el` itself is visible based on its own `display`, `visibility`,
+   * `hidden`, and `getBoundingClientRect()` (width > 0 && height > 0 when layout is active).
+   * Deliberately does NOT reject a MathJax formula input because a MathJax ancestor has
+   * `height: 0px`, `clip: rect(...)`, or `aria-hidden="true"`.
+   */
+  function isElementVisible(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) {
+      return false;
+    }
+    if (el.hidden) {
+      return false;
+    }
+    const inlineStyle = el.style;
+    if (inlineStyle && (inlineStyle.display === 'none' || inlineStyle.visibility === 'hidden')) {
+      return false;
+    }
+    const cs = safeGetComputedStyle(el);
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) {
+      return false;
+    }
+
+    const isMathInput = isMathJaxFormulaInput(el);
+    if (!isMathInput && el.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
+
+    if (typeof el.getBoundingClientRect === 'function' && hasActiveLayout()) {
+      const rect = el.getBoundingClientRect();
+      if (rect && !(rect.width > 0 && rect.height > 0)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isActiveMathJaxFormulaInput(el) {
+    if (!isMathJaxFormulaInput(el)) return false;
+    if (el.disabled === true) return false;
+    return isElementVisible(el);
+  }
+
   /**
    * Returns true if an element is explicitly hidden via attributes or inline/computed CSS.
-   * Deliberately does NOT reject elements solely because `getBoundingClientRect()` is 0x0
-   * when no layout engine is active, except where display/visibility explicitly hides them.
+   * Never hides a MathJax formula input or a container wrapping one solely because of
+   * `aria-hidden="true"`, ancestor `height: 0px`, or `clip: rect(...)`.
    */
   function isExplicitlyHidden(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) {
       return false;
     }
-    if (el.hidden || el.getAttribute('aria-hidden') === 'true') {
+    if (isMathJaxFormulaInput(el)) {
+      return !isElementVisible(el);
+    }
+    if (el.hidden) {
       return true;
     }
     const inlineStyle = el.style;
@@ -282,6 +379,13 @@
       if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') {
         return true;
       }
+    }
+    if (el.getAttribute('aria-hidden') === 'true') {
+      // Do not hide a MathJax container/wrapper that holds active formula inputs
+      if (typeof el.querySelector === 'function' && el.querySelector(MATHJAX_INPUT_SELECTOR)) {
+        return false;
+      }
+      return true;
     }
     return false;
   }
@@ -378,11 +482,17 @@
     }
     const textLen = normalizeInlineText(el.textContent || '').trim().length;
     const interactiveCount = el.querySelectorAll(INTERACTIVE_QUERY).length;
+    const pendingFormulaCount =
+      el.querySelectorAll('.gxst-formula-box-wrap').length +
+      Array.from(el.querySelectorAll('script[type]')).filter((sc) => {
+        const t = (sc.getAttribute('type') || '').toLowerCase();
+        return t.startsWith('math/mml') && (sc.textContent || '').includes('ykl-input');
+      }).length;
     const mediaCount = el.querySelectorAll('img, svg, canvas').length;
-    if (textLen === 0 && interactiveCount === 0 && mediaCount === 0) {
+    if (textLen === 0 && interactiveCount === 0 && pendingFormulaCount === 0 && mediaCount === 0) {
       return 0;
     }
-    return interactiveCount * 100 + Math.min(textLen, 5000) + mediaCount * 15;
+    return (interactiveCount + pendingFormulaCount) * 100 + Math.min(textLen, 5000) + mediaCount * 15;
   }
 
   /**
@@ -501,7 +611,273 @@
     return null;
   }
 
-  function serializeMathMLNode(node) {
+  const MATHML_BINARY_OPS = new Set([
+    '=',
+    '≠',
+    '<',
+    '>',
+    '≤',
+    '≥',
+    '≈',
+    '≡',
+    '+',
+    '-',
+    '±',
+    '∓',
+    '*',
+    '×',
+    '÷',
+    '/',
+    '∈',
+    '∉',
+    '⊂',
+    '⊃',
+    '⊆',
+    '⊇',
+    '∪',
+    '∩',
+    '→',
+    '⇒',
+    '⇔',
+    '↔',
+    '∥',
+    '⊥',
+    '∧',
+    '∨',
+  ]);
+
+  const MATHML_OPEN_OPS = new Set(['(', '[', '{', '⟨', '∠', '△', '¬', '∣']);
+  const MATHML_CLOSE_OPS = new Set([')', ']', '}', '⟩', '!', '°', '∘', '%', '′', '″']);
+  const MATHML_PUNCT_OPS = new Set([',', ';', ':']);
+  const MATHML_SIGN_OPS = new Set(['+', '-', '±', '∓']);
+
+  function getMathMLInputId(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
+    const cls = (node.getAttribute('class') || '').trim();
+    if (/\bykl-input\b|\bMathJax_Input\b|\bgxst-formula-textbox\b/i.test(cls)) {
+      const idVal =
+        (node.getAttribute('data-id') || '').trim() ||
+        (node.getAttribute('id') || '').trim() ||
+        (node.getAttribute('data-name') || '').trim() ||
+        (node.getAttribute('name') || '').trim();
+      if (idVal) return idVal;
+    }
+    const tag = (node.localName || node.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea') {
+      const type = (node.getAttribute('type') || 'text').toLowerCase();
+      if (type !== 'hidden') {
+        const idVal =
+          (node.getAttribute('id') || '').trim() ||
+          (node.getAttribute('data-id') || '').trim() ||
+          (node.getAttribute('name') || '').trim() ||
+          (node.getAttribute('data-name') || '').trim();
+        if (idVal) return idVal;
+      }
+    }
+    return null;
+  }
+
+  function mathMLContainsInput(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    if (getMathMLInputId(node)) return true;
+    if (typeof node.querySelector === 'function') {
+      try {
+        if (
+          node.querySelector(
+            '.ykl-input, .MathJax_Input, .gxst-formula-textbox, input:not([type="hidden"]), textarea'
+          )
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore selector errors on XML documents
+      }
+    }
+    for (const ch of node.children || []) {
+      if (mathMLContainsInput(ch)) return true;
+    }
+    return false;
+  }
+
+  function parseMathMLString(mmlText) {
+    const raw = String(mmlText || '').trim();
+    if (!raw || typeof DOMParser !== 'function') return null;
+
+    const parser = new DOMParser();
+
+    // 1. Strict XML parse
+    try {
+      const xmlDoc = parser.parseFromString(raw, 'application/xml');
+      const parseErr = xmlDoc && xmlDoc.querySelector('parsererror');
+      if (xmlDoc && !parseErr) {
+        const docEl = xmlDoc.documentElement;
+        if (docEl && (docEl.localName || docEl.tagName || '').toLowerCase() === 'math') {
+          return docEl;
+        }
+        const mathEl = xmlDoc.querySelector('math');
+        if (mathEl) return mathEl;
+        if (docEl) return docEl;
+      }
+    } catch {
+      // Fall back to text/html below
+    }
+
+    // 2. HTML fallback (handles named HTML entities like &nbsp;, &middot;, &angle;, &deg;)
+    try {
+      const htmlDoc = parser.parseFromString(raw, 'text/html');
+      if (htmlDoc) {
+        const mathEl = htmlDoc.querySelector('math');
+        if (mathEl) return mathEl;
+        if (htmlDoc.body && htmlDoc.body.firstElementChild) {
+          return htmlDoc.body.firstElementChild;
+        }
+      }
+    } catch {
+      // Ignore parse errors
+    }
+
+    return null;
+  }
+
+  function normalizeMathMLOperator(opText) {
+    const cleaned = normalizeInlineText(opText || '').trim();
+    if (!cleaned) return '';
+    if (cleaned === '⋅' || cleaned === '·' || cleaned === '∗') {
+      return '*';
+    }
+    if (cleaned === '−') {
+      return '-';
+    }
+    return cleaned;
+  }
+
+  function startsWithMtextChild(node) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    const tag = (node.localName || node.tagName || '').toLowerCase();
+    if (tag === 'mtext') return true;
+    if ((tag === 'msup' || tag === 'msub' || tag === 'msubsup') && node.children && node.children[0]) {
+      return startsWithMtextChild(node.children[0]);
+    }
+    return false;
+  }
+
+  function serializeMathMLChildren(elemChildren, collectedInputIds) {
+    const tokens = [];
+    for (const child of elemChildren) {
+      const tag = (child.localName || child.tagName || '').toLowerCase();
+      if (tag === 'mphantom') continue;
+      if (tag === 'mspace') {
+        tokens.push({ tag: 'mspace', text: ' ', isTextUnit: false, isInput: false });
+        continue;
+      }
+      const text = serializeMathMLNode(child, collectedInputIds);
+      if (!text) continue;
+      tokens.push({
+        tag,
+        text,
+        isTextUnit: startsWithMtextChild(child),
+        isInput: Boolean(getMathMLInputId(child)),
+      });
+    }
+
+    if (tokens.length === 0) return '';
+
+    let out = '';
+    let prevToken = null;
+    let prevWasUnaryOrOpen = false;
+
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.tag === 'mspace') {
+        if (out && !out.endsWith(' ')) out += ' ';
+        prevToken = tok;
+        prevWasUnaryOrOpen = true;
+        continue;
+      }
+
+      if (tok.tag === 'mo') {
+        const op = tok.text;
+        const isUnarySign =
+          MATHML_SIGN_OPS.has(op) &&
+          (!prevToken ||
+            prevToken.tag === 'mspace' ||
+            (prevToken.tag === 'mo' && !MATHML_CLOSE_OPS.has(prevToken.text)));
+
+        if (isUnarySign) {
+          if (out && !out.endsWith(' ') && !MATHML_OPEN_OPS.has(out[out.length - 1])) {
+            out += ' ';
+          }
+          out += op;
+          prevToken = tok;
+          prevWasUnaryOrOpen = true;
+          continue;
+        }
+
+        if (MATHML_PUNCT_OPS.has(op)) {
+          out = out.replace(/[ \t]+$/, '');
+          out += `${op} `;
+          prevToken = tok;
+          prevWasUnaryOrOpen = true;
+          continue;
+        }
+
+        if (MATHML_OPEN_OPS.has(op)) {
+          if (
+            out &&
+            !out.endsWith(' ') &&
+            (op === '∠' || op === '△' || op === '¬') &&
+            !MATHML_OPEN_OPS.has(out[out.length - 1])
+          ) {
+            out += ' ';
+          }
+          out += op;
+          prevToken = tok;
+          prevWasUnaryOrOpen = true;
+          continue;
+        }
+
+        if (MATHML_CLOSE_OPS.has(op)) {
+          out = out.replace(/[ \t]+$/, '');
+          out += op;
+          prevToken = tok;
+          prevWasUnaryOrOpen = false;
+          continue;
+        }
+
+        if (MATHML_BINARY_OPS.has(op)) {
+          if (out && !out.endsWith(' ')) out += ' ';
+          out += `${op} `;
+          prevToken = tok;
+          prevWasUnaryOrOpen = true;
+          continue;
+        }
+
+        out += op;
+        prevToken = tok;
+        prevWasUnaryOrOpen = false;
+        continue;
+      }
+
+      // Non-<mo> token
+      if (out && !out.endsWith(' ') && !prevWasUnaryOrOpen) {
+        const needsLeadingSpace =
+          (tok.isTextUnit && !/^[,.;:!?°%)\]}]/.test(tok.text)) ||
+          (prevToken && prevToken.isTextUnit && !/^[,.;:!?°%)\]}]/.test(tok.text)) ||
+          (tok.isInput && prevToken && prevToken.isInput);
+        if (needsLeadingSpace) {
+          out += ' ';
+        }
+      }
+
+      out += tok.text;
+      prevToken = tok;
+      prevWasUnaryOrOpen = false;
+    }
+
+    return out.replace(/[ \t]{2,}/g, ' ').trim();
+  }
+
+  function serializeMathMLNode(node, collectedInputIds = null) {
     if (!node) return '';
     if (node.nodeType === Node.TEXT_NODE) {
       return normalizeInlineText(node.nodeValue || '').trim();
@@ -509,101 +885,333 @@
     if (node.nodeType !== Node.ELEMENT_NODE) {
       return '';
     }
+
+    const inputId = getMathMLInputId(node);
+    if (inputId) {
+      if (Array.isArray(collectedInputIds) && !collectedInputIds.includes(inputId)) {
+        collectedInputIds.push(inputId);
+      }
+      return `[INPUT:${inputId}]`;
+    }
+
     const tag = node.localName ? node.localName.toLowerCase() : node.tagName.toLowerCase();
-    if (tag === 'annotation' || tag === 'annotation-xml') {
+    if (tag === 'annotation' || tag === 'mphantom') {
+      return '';
+    }
+    if (tag === 'annotation-xml') {
+      const innerInput =
+        typeof node.querySelector === 'function'
+          ? node.querySelector('input:not([type="hidden"]), textarea, .ykl-input')
+          : null;
+      if (innerInput) {
+        const innerId = getMathMLInputId(innerInput);
+        if (innerId) {
+          if (Array.isArray(collectedInputIds) && !collectedInputIds.includes(innerId)) {
+            collectedInputIds.push(innerId);
+          }
+          return `[INPUT:${innerId}]`;
+        }
+      }
       return '';
     }
 
-    const elemChildren = Array.from(node.children);
+    const elemChildren = Array.from(node.children || []);
 
     switch (tag) {
-      case 'math':
+      case 'math': {
+        if (!mathMLContainsInput(node)) {
+          const tex = findTexAnnotation(node);
+          if (tex) return tex;
+        }
+        return serializeMathMLChildren(elemChildren, collectedInputIds);
+      }
       case 'semantics': {
-        const tex = findTexAnnotation(node);
-        if (tex) return tex;
-        return elemChildren.map(serializeMathMLNode).filter(Boolean).join('');
+        const hasInput = mathMLContainsInput(node);
+        if (!hasInput) {
+          const tex = findTexAnnotation(node);
+          if (tex) return tex;
+        }
+        const primaryChild = elemChildren.find((ch) => {
+          const chTag = (ch.localName || ch.tagName || '').toLowerCase();
+          return chTag !== 'annotation' && chTag !== 'annotation-xml';
+        });
+        const primaryText = primaryChild ? serializeMathMLNode(primaryChild, collectedInputIds) : '';
+        if (primaryText) {
+          return primaryText;
+        }
+        // Fallback: check annotation-xml for embedded inputs
+        for (const ch of elemChildren) {
+          const chTag = (ch.localName || ch.tagName || '').toLowerCase();
+          if (chTag === 'annotation-xml') {
+            const annOut = serializeMathMLNode(ch, collectedInputIds);
+            if (annOut) return annOut;
+          }
+        }
+        return '';
       }
       case 'mfrac': {
-        const num = serializeMathMLNode(elemChildren[0]);
-        const den = serializeMathMLNode(elemChildren[1]);
-        return `\\frac{${num}}{${den}}`;
+        const num = serializeMathMLNode(elemChildren[0], collectedInputIds);
+        const den = serializeMathMLNode(elemChildren[1], collectedInputIds);
+        return `(${num})/(${den})`;
       }
       case 'msup': {
-        const base = serializeMathMLNode(elemChildren[0]);
-        const exp = serializeMathMLNode(elemChildren[1]);
-        return `${base}^{${exp}}`;
+        const base = serializeMathMLNode(elemChildren[0], collectedInputIds);
+        const exp = serializeMathMLNode(elemChildren[1], collectedInputIds);
+        if (exp === '°' || exp === '∘') {
+          return `${base}°`;
+        }
+        return `${base}^(${exp})`;
       }
       case 'msub': {
-        const base = serializeMathMLNode(elemChildren[0]);
-        const sub = serializeMathMLNode(elemChildren[1]);
-        return `${base}_{${sub}}`;
+        const base = serializeMathMLNode(elemChildren[0], collectedInputIds);
+        const sub = serializeMathMLNode(elemChildren[1], collectedInputIds);
+        return `${base}_${sub}`;
       }
       case 'msubsup': {
-        const base = serializeMathMLNode(elemChildren[0]);
-        const sub = serializeMathMLNode(elemChildren[1]);
-        const sup = serializeMathMLNode(elemChildren[2]);
-        return `${base}_{${sub}}^{${sup}}`;
+        const base = serializeMathMLNode(elemChildren[0], collectedInputIds);
+        const sub = serializeMathMLNode(elemChildren[1], collectedInputIds);
+        const sup = serializeMathMLNode(elemChildren[2], collectedInputIds);
+        return `${base}_${sub}^(${sup})`;
       }
       case 'msqrt': {
-        const inner = elemChildren.map(serializeMathMLNode).join('');
-        return `\\sqrt{${inner}}`;
+        const inner = serializeMathMLChildren(elemChildren, collectedInputIds);
+        return `sqrt(${inner})`;
       }
       case 'mroot': {
-        const base = serializeMathMLNode(elemChildren[0]);
-        const idx = serializeMathMLNode(elemChildren[1]);
-        return `\\sqrt[${idx}]{${base}}`;
+        const base = serializeMathMLNode(elemChildren[0], collectedInputIds);
+        const idx = serializeMathMLNode(elemChildren[1], collectedInputIds);
+        return `root(${idx}, ${base})`;
       }
       case 'mover': {
-        const base = serializeMathMLNode(elemChildren[0]);
-        const over = serializeMathMLNode(elemChildren[1]);
-        return over === '¯' || over === '―' || over === '_'
-          ? `\\overline{${base}}`
-          : over === '→'
-            ? `\\vec{${base}}`
+        const base = serializeMathMLNode(elemChildren[0], collectedInputIds);
+        const over = serializeMathMLNode(elemChildren[1], collectedInputIds);
+        return over === '¯' || over === '―' || over === '‾' || over === '_'
+          ? `overline(${base})`
+          : over === '→' || over === '⃗'
+            ? `vec(${base})`
             : `${base}`;
       }
       case 'munder': {
-        const base = serializeMathMLNode(elemChildren[0]);
-        const under = serializeMathMLNode(elemChildren[1]);
-        return `${base}_{${under}}`;
+        const base = serializeMathMLNode(elemChildren[0], collectedInputIds);
+        const under = serializeMathMLNode(elemChildren[1], collectedInputIds);
+        return `${base}_${under}`;
       }
       case 'munderover': {
-        const base = serializeMathMLNode(elemChildren[0]);
-        const under = serializeMathMLNode(elemChildren[1]);
-        const over = serializeMathMLNode(elemChildren[2]);
-        return `${base}_{${under}}^{${over}}`;
+        const base = serializeMathMLNode(elemChildren[0], collectedInputIds);
+        const under = serializeMathMLNode(elemChildren[1], collectedInputIds);
+        const over = serializeMathMLNode(elemChildren[2], collectedInputIds);
+        return `${base}_${under}^(${over})`;
       }
       case 'mfenced': {
         const open = node.getAttribute('open') ?? '(';
         const close = node.getAttribute('close') ?? ')';
         const sep = node.getAttribute('separators') ?? ',';
-        return `${open}${elemChildren.map(serializeMathMLNode).join(sep)}${close}`;
+        return `${open}${elemChildren
+          .map((ch) => serializeMathMLNode(ch, collectedInputIds))
+          .join(sep)}${close}`;
       }
       case 'mtable': {
-        const rows = elemChildren.map(serializeMathMLNode).filter(Boolean);
-        return rows.join(' \\\\ ');
+        const rows = elemChildren
+          .map((ch) => serializeMathMLNode(ch, collectedInputIds))
+          .filter(Boolean);
+        return rows.join(' ; ');
       }
       case 'mtr':
       case 'mlabeledtr': {
-        const cells = elemChildren.map(serializeMathMLNode);
-        return cells.join(' & ');
+        const cells = elemChildren.map((ch) => serializeMathMLNode(ch, collectedInputIds));
+        return cells.join(' | ');
       }
       case 'mtd': {
-        return elemChildren.map(serializeMathMLNode).join('');
+        return serializeMathMLChildren(elemChildren, collectedInputIds);
       }
       case 'mspace':
         return ' ';
+      case 'mo':
+        return normalizeMathMLOperator(node.textContent || '');
       case 'mn':
       case 'mi':
-      case 'mo':
       case 'mtext':
       case 'ms':
         return normalizeInlineText(node.textContent || '').trim();
+      case 'mrow':
+      case 'mstyle':
+      case 'mpadded':
+      case 'menclose':
+      case 'merror':
       default: {
         if (elemChildren.length === 0) {
           return normalizeInlineText(node.textContent || '').trim();
         }
-        return elemChildren.map(serializeMathMLNode).join('');
+        return serializeMathMLChildren(elemChildren, collectedInputIds);
+      }
+    }
+  }
+
+  function serializeMathMLString(mmlText) {
+    const parsedRoot = parseMathMLString(mmlText);
+    const inputIds = [];
+    if (!parsedRoot) {
+      return { text: '', inputIds };
+    }
+    const text = serializeMathMLNode(parsedRoot, inputIds);
+    return { text, inputIds };
+  }
+
+  function isMathMLScript(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE || el.tagName !== 'SCRIPT') {
+      return false;
+    }
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    return type.startsWith('math/mml');
+  }
+
+  function extractExpectedMathJaxInputIds(root) {
+    const expectedIds = [];
+    let hasFormulaBoxWrap = false;
+    let hasMmlInputScript = false;
+
+    if (!root || typeof root.querySelectorAll !== 'function') {
+      return { expectedIds, hasFormulaBoxWrap, hasMmlInputScript };
+    }
+
+    hasFormulaBoxWrap = Boolean(root.querySelector('.gxst-formula-box-wrap'));
+
+    const scripts = root.querySelectorAll('script[type]');
+    for (const sc of scripts) {
+      if (!isMathMLScript(sc)) continue;
+      const raw = sc.textContent || '';
+      if (!raw.includes('ykl-input')) continue;
+      hasMmlInputScript = true;
+
+      const { inputIds } = serializeMathMLString(raw);
+      for (const id of inputIds) {
+        if (id && !expectedIds.includes(id)) {
+          expectedIds.push(id);
+        }
+      }
+
+      // Regex fallback in case any ykl-input element wasn't captured via DOMParser
+      const tagRegex = /<[^>]*\bykl-input\b[^>]*>/gi;
+      let tagMatch;
+      while ((tagMatch = tagRegex.exec(raw)) !== null) {
+        const tagStr = tagMatch[0];
+        const dataIdMatch = /\bdata-id\s*=\s*["']([^"']+)["']/i.exec(tagStr);
+        const dataNameMatch = /\bdata-name\s*=\s*["']([^"']+)["']/i.exec(tagStr);
+        const idVal = ((dataIdMatch && dataIdMatch[1]) || (dataNameMatch && dataNameMatch[1]) || '').trim();
+        if (idVal && !expectedIds.includes(idVal)) {
+          expectedIds.push(idVal);
+        }
+      }
+    }
+
+    return { expectedIds, hasFormulaBoxWrap, hasMmlInputScript };
+  }
+
+  function findMathJaxInputInRoot(root, expectedId) {
+    if (!root || !expectedId) return null;
+    const idStr = String(expectedId).trim();
+    if (!idStr) return null;
+    const escaped = cssEscape(idStr);
+
+    const directSelectors = [
+      `input#${escaped}`,
+      `textarea#${escaped}`,
+      `input[name="${escaped}"]`,
+      `textarea[name="${escaped}"]`,
+      `input[data-id="${escaped}"]`,
+    ];
+    if (!idStr.includes('|')) {
+      const escapedTb = cssEscape(`${idStr}|tb`);
+      directSelectors.push(`input[name="${escapedTb}"]`);
+    } else {
+      const baseId = idStr.split('|')[0];
+      if (baseId) {
+        directSelectors.push(`input#${cssEscape(baseId)}`, `textarea#${cssEscape(baseId)}`);
+      }
+    }
+
+    for (const sel of directSelectors) {
+      try {
+        const found = root.querySelector(sel);
+        if (found && isMathJaxFormulaInput(found)) {
+          return found;
+        }
+      } catch {
+        // Ignore selector errors
+      }
+    }
+
+    // Fallback: document.getElementById constrained to root
+    const byId = document.getElementById(idStr);
+    if (byId && root.contains(byId) && isMathJaxFormulaInput(byId)) {
+      return byId;
+    }
+
+    // Fallback: scan MathJax inputs inside root by id / name / prefix
+    try {
+      const allMathInputs = root.querySelectorAll(MATHJAX_INPUT_SELECTOR);
+      for (const inp of allMathInputs) {
+        const inpId = (inp.id || '').trim();
+        const inpName = (inp.getAttribute('name') || '').trim();
+        if (
+          inpId === idStr ||
+          inpName === idStr ||
+          inpName === `${idStr}|tb` ||
+          inpName.startsWith(`${idStr}|`) ||
+          (idStr.includes('|') && inpId === idStr.split('|')[0])
+        ) {
+          return inp;
+        }
+      }
+    } catch {
+      // Ignore selector errors
+    }
+
+    return null;
+  }
+
+  async function waitForMathJaxFormulaInputs(
+    container,
+    timeoutMs = MATHJAX_WAIT_TIMEOUT_MS,
+    pollIntervalMs = MATHJAX_POLL_INTERVAL_MS
+  ) {
+    if (!container) return;
+
+    const initial = extractExpectedMathJaxInputIds(container);
+    if (
+      initial.expectedIds.length === 0 &&
+      !initial.hasFormulaBoxWrap &&
+      !initial.hasMmlInputScript
+    ) {
+      return;
+    }
+
+    const areAllRendered = () => {
+      const current = extractExpectedMathJaxInputIds(container);
+      if (current.expectedIds.length > 0) {
+        return current.expectedIds.every((id) => Boolean(findMathJaxInputInRoot(container, id)));
+      }
+      if (current.hasFormulaBoxWrap || current.hasMmlInputScript) {
+        try {
+          return Boolean(container.querySelector(MATHJAX_INPUT_SELECTOR));
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (areAllRendered()) {
+      return;
+    }
+
+    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || MATHJAX_WAIT_TIMEOUT_MS);
+    const interval = Math.max(50, Number(pollIntervalMs) || MATHJAX_POLL_INTERVAL_MS);
+
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(interval, Math.max(10, deadline - Date.now()))));
+      if (areAllRendered()) {
+        return;
       }
     }
   }
@@ -624,7 +1232,7 @@
 
   /**
    * For a MathJax v2 rendered element (`.MathJax`, `.MathJax_SVG`, `.MathJax_Display`),
-   * find its paired `<script type="math/tex">` sibling or descendant.
+   * find its paired `<script type="math/...">` sibling or descendant.
    */
   function findPairedMathJaxScript(el) {
     if (!el) return null;
@@ -639,13 +1247,21 @@
       }
     }
 
-    // 2. Immediate next element sibling
+    // 2. Immediate next element sibling (skipping MathJax assistive/preview spans)
     let next = el.nextElementSibling;
-    if (next && isMathJaxScript(next)) {
-      return next;
+    let hops = 0;
+    while (next && hops < 3) {
+      if (isMathJaxScript(next)) {
+        return next;
+      }
+      if (!safeMatches(next, '.MJX_Assistive_MathML, .MathJax_Preview, .MathJax_Processing')) {
+        break;
+      }
+      next = next.nextElementSibling;
+      hops++;
     }
 
-    // 3. Inside `.MathJax_Display`, look at the next sibling after `.MathJax_Display` or child script
+    // 3. Inside `.MathJax_Display`, look at child script or inner Frame id
     if (safeMatches(el, '.MathJax_Display, .MathJax_SVG_Display')) {
       const innerScript = el.querySelector('script[type^="math/"]');
       if (innerScript && isMathJaxScript(innerScript)) {
@@ -658,6 +1274,15 @@
         if (byId && isMathJaxScript(byId)) {
           return byId;
         }
+      }
+    }
+
+    // 4. Fallback inside `.gxst-formula-box-wrap` if it contains a single MathJax script
+    const formulaWrap = safeClosest(el, '.gxst-formula-box-wrap');
+    if (formulaWrap) {
+      const wrapScripts = Array.from(formulaWrap.querySelectorAll('script[type]')).filter(isMathJaxScript);
+      if (wrapScripts.length === 1) {
+        return wrapScripts[0];
       }
     }
 
@@ -2054,11 +2679,13 @@
     const dragItemMap = {};
     const dropZoneMap = {};
     const selectFieldMap = {};
+    const fieldElementMap = {};
 
     const radioGroupByKey = new Map();
     const anonRadioGroupIds = new WeakMap();
     const clickGroupIds = new WeakMap();
     const consumedNodes = new WeakSet();
+    const registeredElements = new WeakSet();
     const fieldById = new Map();
     const dropById = new Map();
 
@@ -2134,12 +2761,65 @@
       return normalizeInlineText(parts.join('')).trim();
     }
 
+    function registerInputsForMathFormula(mathEl, inputIds, formulaText) {
+      const formulaWrap = safeClosest(mathEl, '.gxst-formula-box-wrap');
+      const searchRoots = [mathEl, formulaWrap, container].filter(Boolean);
+      const registeredIds = [];
+
+      const findInScopes = (expectedId) => {
+        for (const root of searchRoots) {
+          const found = findMathJaxInputInRoot(root, expectedId);
+          if (found) return found;
+        }
+        return null;
+      };
+
+      // 1. Register inputs referenced in MathML (preserves exact formula order and data-id mapping)
+      if (Array.isArray(inputIds)) {
+        for (const expectedId of inputIds) {
+          const inp = findInScopes(expectedId);
+          if (inp && !registeredElements.has(inp) && isActiveMathJaxFormulaInput(inp)) {
+            const preferredId = (inp.id || expectedId || inp.getAttribute('name') || '').trim();
+            const fid = registerTextOrNumberField(inp, {
+              isMathJaxInput: true,
+              preferredFieldId: preferredId,
+              formulaContext: formulaText,
+            });
+            registeredIds.push(fid);
+          }
+        }
+      }
+
+      // 2. Catch any additional active MathJax inputs nested directly inside `mathEl`
+      if (mathEl && typeof mathEl.querySelectorAll === 'function') {
+        let nested = [];
+        try {
+          nested = Array.from(mathEl.querySelectorAll(MATHJAX_INPUT_SELECTOR));
+        } catch {
+          nested = [];
+        }
+        for (const inp of nested) {
+          if (!registeredElements.has(inp) && isActiveMathJaxFormulaInput(inp)) {
+            const preferredId = (inp.id || inp.getAttribute('name') || '').trim();
+            const fid = registerTextOrNumberField(inp, {
+              isMathJaxInput: true,
+              preferredFieldId: preferredId,
+              formulaContext: formulaText,
+            });
+            registeredIds.push(fid);
+          }
+        }
+      }
+
+      return registeredIds;
+    }
+
     /**
-     * Try to serialize a math element (`MathJax` v2/v3, `KaTeX`, `<math>`, `<script type="math/tex">`).
+     * Try to serialize a math element (`MathJax` v2/v3, `KaTeX`, `<math>`, `<script type="math/...">`).
      * Returns string if handled (even `""` for preview/deduped frames), or `null` if not a math node.
      */
-    function trySerializeMathNode(el, visitedSet) {
-      // 1. MathJax v2 Preview
+    function trySerializeMathNode(el, visitedSet, registerInputs = false) {
+      // 1. MathJax v2 Preview & Assistive MathML duplicates
       if (safeMatches(el, '.MathJax_Preview')) {
         const next = el.nextElementSibling;
         if (
@@ -2152,36 +2832,98 @@
         return null;
       }
 
-      // 2. MathJax v2 <script type="math/tex">
+      if (safeMatches(el, '.MJX_Assistive_MathML')) {
+        const prev = el.previousElementSibling;
+        if (
+          (prev && safeMatches(prev, '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display')) ||
+          safeClosest(el.parentElement, '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display')
+        ) {
+          return '';
+        }
+        return null;
+      }
+
+      // 2. MathJax v2 <script type="math/mml"> / <script type="math/tex">
       if (el.tagName === 'SCRIPT') {
         if (!isMathJaxScript(el)) {
           return '';
         }
         const type = (el.getAttribute('type') || '').toLowerCase();
         const isDisplay = type.includes('mode=display');
+
+        if (isMathMLScript(el)) {
+          const { text, inputIds } = serializeMathMLString(el.textContent || '');
+          const frameId = el.id ? `${el.id}-Frame` : '';
+          const pairedFrame = frameId ? document.getElementById(frameId) : null;
+          if (pairedFrame && !visitedSet.has(pairedFrame)) {
+            visitedSet.add(pairedFrame);
+          }
+          if (registerInputs) {
+            registerInputsForMathFormula(pairedFrame || el, inputIds, text);
+          }
+          if (!text) return '';
+          return isDisplay ? `\n${text}\n` : text;
+        }
+
         const tex = (el.textContent || '').trim();
         return wrapFormula(tex, isDisplay);
       }
 
       // 3. MathJax v2 rendered frame (.MathJax, .MathJax_SVG, .MathJax_Display)
       if (safeMatches(el, '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display')) {
+        const isDisplayFrame = safeMatches(el, '.MathJax_Display, .MathJax_SVG_Display');
         const pairedScript = findPairedMathJaxScript(el);
         if (pairedScript) {
           visitedSet.add(pairedScript);
           const type = (pairedScript.getAttribute('type') || '').toLowerCase();
-          const isDisplay =
-            type.includes('mode=display') || safeMatches(el, '.MathJax_Display, .MathJax_SVG_Display');
-          const tex = (pairedScript.textContent || '').trim();
-          return wrapFormula(tex, isDisplay);
+          const isDisplay = type.includes('mode=display') || isDisplayFrame;
+
+          if (isMathMLScript(pairedScript)) {
+            const { text, inputIds } = serializeMathMLString(pairedScript.textContent || '');
+            if (registerInputs) {
+              registerInputsForMathFormula(el, inputIds, text);
+            }
+            if (text) {
+              return isDisplay ? `\n${text}\n` : text;
+            }
+          } else {
+            const tex = (pairedScript.textContent || '').trim();
+            if (registerInputs) {
+              registerInputsForMathFormula(el, [], tex);
+            }
+            return wrapFormula(tex, isDisplay);
+          }
         }
-        const ann = findTexAnnotation(el);
-        if (ann) {
-          return wrapFormula(ann, safeMatches(el, '.MathJax_Display, .MathJax_SVG_Display'));
-        }
+
         const mathEl = el.querySelector('math');
         if (mathEl) {
-          return wrapFormula(serializeMathMLNode(mathEl), safeMatches(el, '.MathJax_Display'));
+          const collectedIds = [];
+          const text = serializeMathMLNode(mathEl, collectedIds);
+          if (registerInputs) {
+            registerInputsForMathFormula(el, collectedIds, text);
+          }
+          if (text) {
+            return isDisplayFrame ? `\n${text}\n` : text;
+          }
         }
+
+        const nestedInputs = Array.from(el.querySelectorAll(MATHJAX_INPUT_SELECTOR)).filter(
+          isActiveMathJaxFormulaInput
+        );
+        if (nestedInputs.length > 0) {
+          const rawFallbackText = normalizeInlineText(el.textContent || '').trim();
+          const registeredIds = registerInputs
+            ? registerInputsForMathFormula(el, [], rawFallbackText)
+            : nestedInputs.map((inp) => (inp.id || inp.getAttribute('name') || '').trim()).filter(Boolean);
+          const markers = registeredIds.map((id) => `[INPUT:${id}]`).join(' ');
+          return rawFallbackText ? `${rawFallbackText} ${markers}`.trim() : markers;
+        }
+
+        const ann = findTexAnnotation(el);
+        if (ann) {
+          return wrapFormula(ann, isDisplayFrame);
+        }
+
         // Fallback: if rendered as SVG without TeX/MathML, let inner media marker come through if present
         const innerSvg = el.querySelector('svg');
         if (innerSvg && mediaDiscovery.idByElement.has(innerSvg)) {
@@ -2194,13 +2936,22 @@
       // 4. MathJax v3 (<mjx-container>)
       if (el.tagName.toLowerCase() === 'mjx-container') {
         const isDisplay = el.getAttribute('display') === 'true';
+        const mathEl = el.querySelector('math');
+        if (mathEl && mathMLContainsInput(mathEl)) {
+          const collectedIds = [];
+          const text = serializeMathMLNode(mathEl, collectedIds);
+          if (registerInputs) {
+            registerInputsForMathFormula(el, collectedIds, text);
+          }
+          return isDisplay ? `\n${text}\n` : text;
+        }
         const ann = findTexAnnotation(el) || el.getAttribute('data-tex') || el.getAttribute('data-latex');
         if (ann) {
           return wrapFormula(ann, isDisplay);
         }
-        const mathEl = el.querySelector('math');
         if (mathEl) {
-          return wrapFormula(serializeMathMLNode(mathEl), isDisplay);
+          const serialized = serializeMathMLNode(mathEl);
+          return isDisplay ? `\n${serialized}\n` : serialized;
         }
         const innerSvg = el.querySelector('svg');
         if (innerSvg && mediaDiscovery.idByElement.has(innerSvg)) {
@@ -2219,7 +2970,8 @@
         }
         const mathEl = el.querySelector('math');
         if (mathEl) {
-          return wrapFormula(serializeMathMLNode(mathEl), isDisplay);
+          const serialized = serializeMathMLNode(mathEl);
+          return isDisplay ? `\n${serialized}\n` : serialized;
         }
         const fallback = normalizeInlineText(el.textContent || '').trim();
         return fallback ? wrapFormula(fallback, isDisplay) : '';
@@ -2228,8 +2980,12 @@
       // 6. Native MathML <math>
       if ((el.localName || el.tagName).toLowerCase() === 'math') {
         const isDisplay = (el.getAttribute('display') || '').toLowerCase() === 'block';
-        const serialized = serializeMathMLNode(el);
-        return wrapFormula(serialized, isDisplay);
+        const collectedIds = [];
+        const serialized = serializeMathMLNode(el, collectedIds);
+        if (registerInputs && collectedIds.length > 0) {
+          registerInputsForMathFormula(el, collectedIds, serialized);
+        }
+        return isDisplay ? `\n${serialized}\n` : serialized;
       }
 
       return null;
@@ -2287,9 +3043,34 @@
       return ids;
     }
 
-    function registerTextOrNumberField(el) {
-      const fieldId = nextFieldId();
+    function registerTextOrNumberField(el, opts = {}) {
+      if (registeredElements.has(el)) {
+        return el.getAttribute('data-qa-field-id') || '';
+      }
+
+      const isMathInput = Boolean(opts.isMathJaxInput) || isMathJaxFormulaInput(el);
+      const domId = (el.id || '').trim();
+      const nameAttr = (el.getAttribute('name') || '').trim();
+
+      let fieldId;
+      if (isMathInput) {
+        const preferred = String(opts.preferredFieldId || domId || nameAttr || '').trim();
+        fieldId = preferred && !fieldById.has(preferred) ? preferred : nextFieldId();
+      } else {
+        fieldId = nextFieldId();
+      }
+
       el.setAttribute('data-qa-field-id', fieldId);
+      registeredElements.add(el);
+      consumedNodes.add(el);
+
+      fieldElementMap[fieldId] = el;
+      if (domId && !fieldElementMap[domId]) {
+        fieldElementMap[domId] = el;
+      }
+      if (nameAttr && !fieldElementMap[nameAttr]) {
+        fieldElementMap[nameAttr] = el;
+      }
 
       const isTextarea = el.tagName === 'TEXTAREA';
       const { isNumeric, numericLocale } = isTextarea
@@ -2300,23 +3081,47 @@
       const parsedMaxLen = rawMaxLen !== null && rawMaxLen !== '' ? Number(rawMaxLen) : null;
       const maxLength = Number.isFinite(parsedMaxLen) && parsedMaxLen >= 0 ? parsedMaxLen : null;
 
+      let label = findAssociatedLabelText(el);
+      const formulaContext = typeof opts.formulaContext === 'string' ? opts.formulaContext.trim() : '';
+      if (formulaContext) {
+        if (!label) {
+          label = `Formula: ${formulaContext}`;
+        } else if (!label.includes(formulaContext)) {
+          label = `${label} (Formula: ${formulaContext})`;
+        }
+      }
+
+      const context = { before: '', after: '' };
+      if (formulaContext) {
+        context.formula = formulaContext;
+        const token = `[INPUT:${fieldId}]`;
+        const tokIdx = formulaContext.indexOf(token);
+        if (tokIdx !== -1) {
+          context.before = formulaContext.slice(0, tokIdx).trim();
+          context.after = formulaContext.slice(tokIdx + token.length).trim();
+        }
+      }
+
       const field = {
         fieldId,
         type: isTextarea ? 'textarea' : isNumeric ? 'number' : 'text',
         tagName: el.tagName.toLowerCase(),
         inputType: isTextarea ? 'textarea' : (el.getAttribute('type') || 'text').toLowerCase(),
-        name: el.getAttribute('name') || '',
-        domId: el.id || '',
+        name: nameAttr,
+        domId,
         value: typeof el.value === 'string' ? el.value : '',
         placeholder: el.getAttribute('placeholder') || '',
         maxLength,
-        label: findAssociatedLabelText(el),
+        label,
         units: { before: '', after: '' },
-        context: { before: '', after: '' },
+        context,
         disabled: Boolean(el.disabled),
         readOnly: Boolean(el.readOnly),
       };
 
+      if (isMathInput) {
+        field.isMathJaxInput = true;
+      }
       if (numericLocale) {
         field.numericLocale = numericLocale;
       }
@@ -3020,8 +3825,8 @@
         return '';
       }
 
-      // 1. Math elements (handled before hidden checks because <script type="math/tex"> is non-rendered!)
-      const mathOut = trySerializeMathNode(node, consumedNodes);
+      // 1. Math elements (handled before hidden checks because <script type="math/..."> is non-rendered!)
+      const mathOut = trySerializeMathNode(node, consumedNodes, true);
       if (mathOut !== null) {
         return mathOut;
       }
@@ -3030,6 +3835,15 @@
       //    are handled inside `registerDropdownField` without skipping their options).
       if (isExplicitlyHidden(node)) {
         return '';
+      }
+
+      // 2b. Standalone MathJax formula inputs (e.g. inside .gxst-formula-box-wrap without .MathJax)
+      if (isMathJaxFormulaInput(node)) {
+        if (!isActiveMathJaxFormulaInput(node)) {
+          return '';
+        }
+        const fieldId = registerTextOrNumberField(node, { isMathJaxInput: true });
+        return `[INPUT:${fieldId}]`;
       }
 
       // 3. Custom dropdown widgets (`.ykl-select`, `[role="combobox"]`, `.gxs-select`, `.custom-select`,
@@ -3167,6 +3981,41 @@
     const rawPrompt = walkChildren(container, { inTableCell: false });
     const promptText = normalizeBlockText(rawPrompt);
 
+    // Safety net: ensure no active MathJax / formula-box input inside `container` was missed
+    try {
+      const strayMathInputs = container.querySelectorAll(MATHJAX_INPUT_SELECTOR);
+      for (const inp of strayMathInputs) {
+        if (registeredElements.has(inp)) continue;
+        if (isInsideIgnoredChrome(inp, container)) continue;
+        if (!isActiveMathJaxFormulaInput(inp)) continue;
+
+        let formulaContext = '';
+        const mathFrame = safeClosest(
+          inp,
+          '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display'
+        );
+        const pairedScript = mathFrame ? findPairedMathJaxScript(mathFrame) : null;
+        if (pairedScript && isMathMLScript(pairedScript)) {
+          formulaContext = serializeMathMLString(pairedScript.textContent || '').text;
+        } else {
+          const wrap = safeClosest(inp, '.gxst-formula-box-wrap');
+          if (wrap) {
+            const mml = Array.from(wrap.querySelectorAll('script[type]')).find(isMathMLScript);
+            if (mml) {
+              formulaContext = serializeMathMLString(mml.textContent || '').text;
+            }
+          }
+        }
+
+        registerTextOrNumberField(inp, {
+          isMathJaxInput: true,
+          formulaContext,
+        });
+      }
+    } catch {
+      // Ignore query errors
+    }
+
     // Enrich fields and dropzones with exact surrounding text context & detected units
     enrichSurroundingContext(promptText, fieldById, dropById);
 
@@ -3178,34 +4027,52 @@
       dragItemMap,
       dropZoneMap,
       selectFieldMap,
+      fieldElementMap,
     };
   }
 
   function enrichSurroundingContext(promptText, fieldById, dropById) {
-    const markerRegex = /\[\[(field_\d+|drop_\d+)\]\]/g;
+    const markerRegex = /\[\[(field_\d+|drop_\d+)\]\]|\[INPUT:([^\]]+)\]/g;
     let match;
 
     while ((match = markerRegex.exec(promptText)) !== null) {
-      const markerId = match[1];
-      const target = markerId.startsWith('field_')
-        ? fieldById.get(markerId)
-        : dropById.get(markerId);
+      const markerId = match[1] || match[2];
+      const isDrop = Boolean(match[1] && match[1].startsWith('drop_'));
+      const target = isDrop ? dropById.get(markerId) : fieldById.get(markerId);
 
       if (!target || !target.context) continue;
 
       const startIdx = match.index;
       const endIdx = startIdx + match[0].length;
 
-      // Restrict context window to the same line (up to 40 chars on each side)
+      // Restrict context window to the same line (up to 60 chars on each side for math formulas)
       const lineStart = promptText.lastIndexOf('\n', startIdx - 1) + 1;
       const nextNewline = promptText.indexOf('\n', endIdx);
       const lineEnd = nextNewline === -1 ? promptText.length : nextNewline;
 
-      const beforeRaw = promptText.slice(Math.max(lineStart, startIdx - 40), startIdx);
-      const afterRaw = promptText.slice(endIdx, Math.min(lineEnd, endIdx + 40));
+      const windowChars = match[2] ? 60 : 40;
+      const beforeRaw = promptText.slice(Math.max(lineStart, startIdx - windowChars), startIdx);
+      const afterRaw = promptText.slice(endIdx, Math.min(lineEnd, endIdx + windowChars));
 
       target.context.before = beforeRaw.trim();
       target.context.after = afterRaw.trim();
+
+      if (target.isMathJaxInput) {
+        const fullLine = promptText.slice(lineStart, lineEnd).trim();
+        if (fullLine && (!target.label || fullLine.length > (target.context.formula || '').length)) {
+          if (fullLine.length <= 240) {
+            target.context.formula = target.context.formula || fullLine;
+            if (!target.label) {
+              target.label = `Formula: ${fullLine}`;
+            } else if (
+              target.label.startsWith('Formula: ') &&
+              fullLine.includes(target.label.slice('Formula: '.length))
+            ) {
+              target.label = `Formula: ${fullLine}`;
+            }
+          }
+        }
+      }
 
       if (target.units) {
         const afterUnit = UNIT_AFTER_REGEX.exec(afterRaw);
@@ -3241,6 +4108,7 @@
     ykNs.dragItemMap = {};
     ykNs.dropZoneMap = {};
     ykNs.selectFieldMap = {};
+    ykNs.fieldElementMap = {};
 
     const container =
       options && options.container && options.container.nodeType === Node.ELEMENT_NODE
@@ -3270,6 +4138,9 @@
       }
     }
 
+    // Wait for MathJax to finish typesetting any formula inputs (<script type="math/mml"> with ykl-input / .gxst-formula-box-wrap)
+    await waitForMathJaxFormulaInputs(container);
+
     // Step 1: Strictly discover in-container media elements in DOM order so markers match indices
     const mediaDiscovery = discoverMediaElements(container);
 
@@ -3282,11 +4153,13 @@
       dragItemMap,
       dropZoneMap,
       selectFieldMap,
+      fieldElementMap,
     } = serializeContainer(container, mediaDiscovery);
 
     ykNs.dragItemMap = dragItemMap;
     ykNs.dropZoneMap = dropZoneMap;
     ykNs.selectFieldMap = selectFieldMap;
+    ykNs.fieldElementMap = fieldElementMap;
 
     // Step 3: Rasterize SVGs/canvases and harvest images asynchronously (after DOM markers are stamped)
     const mediaItems = await extractMediaFromDiscovery(mediaDiscovery, container);
@@ -3310,6 +4183,9 @@
     version: VERSION,
     CONTAINER_SELECTORS,
     findTaskContainer,
+    isElementVisible,
+    waitForMathJaxFormulaInputs,
+    serializeMathMLString,
     captureElementToPngBase64,
     extractMedia,
     extractTaskContext,

@@ -2772,6 +2772,8 @@
 
   const EDITABLE_TASK_CONTROLS_SELECTOR = [
     'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"])',
+    'input.MathJax_Input',
+    'input.gxst-formula-textbox',
     'textarea',
     'select',
     '.ykl-select',
@@ -3049,6 +3051,30 @@
     return texts.some((t) => t && FORBIDDEN_SUBMIT_REGEX.test(normalizeControlText(t)));
   }
 
+  function isMathJaxFormulaControl(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
+    if (el.matches && el.matches('.MathJax_Input, .gxst-formula-textbox')) return true;
+    return Boolean(el.closest && el.closest('.MathJax, .MathJax_SVG, .MathJax_Display, .gxst-formula-box-wrap'));
+  }
+
+  function isOwnElementDisplayed(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE || el.hidden) return false;
+    try {
+      const cs = window.getComputedStyle(el);
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect && rect.width === 0 && rect.height === 0) {
+        return false;
+      }
+    } catch {
+      // Ignore layout errors
+    }
+    return true;
+  }
+
   function isEditableTaskControl(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     if (isInsideExtensionUi(el)) return false;
@@ -3062,6 +3088,11 @@
         el.classList.contains('readonly'))
     ) {
       return false;
+    }
+
+    if (isMathJaxFormulaControl(el)) {
+      if (el.readOnly) return false;
+      return isOwnElementDisplayed(el);
     }
 
     if (el.tagName === 'TEXTAREA') {
@@ -3099,7 +3130,8 @@
 
   /**
    * Case A detector: returns the active task form/container if the page has `#taskhtml`
-   * or `form.taskForm` with at least one editable input/radio/select/editor/drag-drop widget.
+   * or `form.taskForm` with at least one editable input/radio/select/editor/drag-drop widget
+   * or pending MathJax formula input (`script[type="math/mml"]` with `ykl-input` / `.gxst-formula-box-wrap`).
    */
   function detectActiveTaskForm() {
     const roots = [
@@ -3117,6 +3149,17 @@
       if (controls.some((ctrl) => isEditableTaskControl(ctrl))) {
         return root;
       }
+      // Recognize MathJax formula inputs even before MathJax finishes typesetting
+      if (root.querySelector('.gxst-formula-box-wrap')) {
+        return root;
+      }
+      const scripts = root.querySelectorAll('script[type]');
+      for (const sc of scripts) {
+        const type = (sc.getAttribute('type') || '').toLowerCase();
+        if (type.startsWith('math/mml') && (sc.textContent || '').includes('ykl-input')) {
+          return root;
+        }
+      }
     }
     return null;
   }
@@ -3124,8 +3167,18 @@
   /**
    * Locate the enabled visible task Submit/Next button while strictly refusing
    * finish/cancel/back/exit/reset buttons.
+   * Prioritizes `#submitAnswerBtn` inside `form.taskForm .task-buttons` before generic submit buttons.
    */
   function findTaskSubmitButton() {
+    // 0. Highest priority: YaKlass canonical submit button `#submitAnswerBtn` inside `form.taskForm .task-buttons`
+    const canonicalBtn =
+      document.querySelector('form.taskForm .task-buttons #submitAnswerBtn') ||
+      document.querySelector('form.taskForm #submitAnswerBtn') ||
+      document.getElementById('submitAnswerBtn');
+    if (canonicalBtn && isClickableControlEnabled(canonicalBtn) && !isForbiddenSubmitControl(canonicalBtn)) {
+      return canonicalBtn;
+    }
+
     const scopes = [
       { el: document.querySelector('form.taskForm'), allowGenericSubmit: true },
       { el: document.querySelector('#taskhtml'), allowGenericSubmit: true },
@@ -3180,10 +3233,169 @@
     return null;
   }
 
+  function parseSameOriginLinkUrl(linkEl) {
+    if (!linkEl || linkEl.tagName !== 'A') return null;
+    const rawHref = (linkEl.getAttribute('href') || '').trim();
+    if (!rawHref || rawHref === '#' || /^javascript:/i.test(rawHref)) return null;
+    try {
+      const parsedUrl = new URL(linkEl.href, window.location.href);
+      if (parsedUrl.origin !== window.location.origin) return null;
+      return `${parsedUrl.origin}${parsedUrl.pathname}${parsedUrl.search}`;
+    } catch {
+      return null;
+    }
+  }
+
+  function getTestExNavBar() {
+    return (
+      document.querySelector('.vs-test.test-ex-nav-v2') ||
+      document.querySelector('.test-ex-nav-v2')
+    );
+  }
+
+  function getUnansweredTestNavUrlSet(navBar) {
+    const urls = new Set();
+    if (!navBar) return urls;
+    const links = navBar.querySelectorAll(
+      '.test-ex-nav-v2__item:not(.is-answered):not(.is-current) a.test-ex-nav-v2__link'
+    );
+    for (const a of links) {
+      const norm = parseSameOriginLinkUrl(a);
+      if (norm) urls.add(norm);
+    }
+    return urls;
+  }
+
+  function getAnsweredOrCurrentTestNavUrlSet(navBar) {
+    const urls = new Set();
+    if (!navBar) return urls;
+    const links = navBar.querySelectorAll(
+      '.test-ex-nav-v2__item.is-answered a.test-ex-nav-v2__link, .test-ex-nav-v2__item.is-current a.test-ex-nav-v2__link'
+    );
+    for (const a of links) {
+      const norm = parseSameOriginLinkUrl(a);
+      if (norm) urls.add(norm);
+    }
+    return urls;
+  }
+
+  /**
+   * Locate the next unanswered task link inside the YaKlass top test bar `.vs-test.test-ex-nav-v2`.
+   * Prefers unanswered items after `.is-current` before wrapping around to earlier ones.
+   */
+  function findUnansweredTestNavLink(navBar, visitedSet, currentNormalizedUrl) {
+    if (!navBar) return null;
+
+    const allItems = Array.from(navBar.querySelectorAll('.test-ex-nav-v2__item'));
+    const currentIdx = allItems.findIndex((item) => item.classList.contains('is-current'));
+
+    const unansweredLinks = Array.from(
+      navBar.querySelectorAll(
+        '.test-ex-nav-v2__item:not(.is-answered):not(.is-current) a.test-ex-nav-v2__link'
+      )
+    );
+
+    const validLinks = [];
+    for (const a of unansweredLinks) {
+      if (!isClickableControlEnabled(a)) continue;
+      const normUrl = parseSameOriginLinkUrl(a);
+      if (!normUrl) continue;
+      if (normUrl === currentNormalizedUrl) continue;
+      if (visitedSet && visitedSet.has(normUrl)) continue;
+      validLinks.push(a);
+    }
+
+    if (validLinks.length === 0) return null;
+
+    if (currentIdx >= 0) {
+      const afterCurrent = [];
+      const beforeCurrent = [];
+      for (const a of validLinks) {
+        const item = a.closest('.test-ex-nav-v2__item');
+        const idx = item ? allItems.indexOf(item) : -1;
+        if (idx > currentIdx) {
+          afterCurrent.push(a);
+        } else {
+          beforeCurrent.push(a);
+        }
+      }
+      return afterCurrent[0] || beforeCurrent[0] || null;
+    }
+
+    return validLinks[0];
+  }
+
+  function areAllTestNavItemsAnswered(navBar, visitedSet, currentNormalizedUrl, justSubmittedCurrent = false) {
+    if (!navBar) return false;
+    const allItems = Array.from(navBar.querySelectorAll('.test-ex-nav-v2__item'));
+    if (allItems.length === 0) return false;
+    if (allItems.every((item) => item.classList.contains('is-answered'))) {
+      return true;
+    }
+    if (justSubmittedCurrent) {
+      return allItems.every(
+        (item) =>
+          item.classList.contains('is-answered') ||
+          (item.classList.contains('is-current') &&
+            Boolean(visitedSet && visitedSet.has(currentNormalizedUrl)))
+      );
+    }
+    return false;
+  }
+
+  /**
+   * Fallback "Next task" link (`a.nav-btn-right`):
+   * Allowed ONLY if it points to an unanswered task in `.test-ex-nav-v2` OR no `.test-ex-nav-v2` bar is present.
+   */
+  function findFallbackNextBtnRight(navBar, visitedSet, currentNormalizedUrl) {
+    const candidates = Array.from(document.querySelectorAll('a.nav-btn-right'));
+    if (candidates.length === 0) return null;
+
+    const unansweredNavUrls = navBar ? getUnansweredTestNavUrlSet(navBar) : null;
+
+    for (const a of candidates) {
+      if (!isClickableControlEnabled(a)) continue;
+      if (isForbiddenSubmitControl(a)) continue;
+      const normUrl = parseSameOriginLinkUrl(a);
+      if (!normUrl) continue;
+      if (normUrl === currentNormalizedUrl) continue;
+      if (visitedSet && visitedSet.has(normUrl)) continue;
+
+      if (navBar) {
+        if (!unansweredNavUrls.has(normUrl)) {
+          continue;
+        }
+      } else if (isTaskLinkMarkedCompleted(a)) {
+        continue;
+      }
+
+      return a;
+    }
+
+    return null;
+  }
+
+  /**
+   * Overview link (`a.test-ex-nav-v2__overview`, "Список заданий") when all tasks in `.test-ex-nav-v2` are answered.
+   */
+  function findTestNavOverviewLink(navBar, currentNormalizedUrl) {
+    const link =
+      (navBar && navBar.querySelector('a.test-ex-nav-v2__overview')) ||
+      document.querySelector('a.test-ex-nav-v2__overview');
+    if (!link || !isClickableControlEnabled(link)) return null;
+    const normUrl = parseSameOriginLinkUrl(link);
+    if (!normUrl || normUrl === currentNormalizedUrl) return null;
+    return link;
+  }
+
   /**
    * Case B Step 1: Find a visible "Next task" / "Start" / "Continue" button or link.
    */
-  function findNextOrStartButton() {
+  function findNextOrStartButton(visitedSet = null, currentNormalizedUrl = '') {
+    const navBar = getTestExNavBar();
+    const unansweredNavUrls = navBar ? getUnansweredTestNavUrlSet(navBar) : null;
+    const answeredNavUrls = navBar ? getAnsweredOrCurrentTestNavUrlSet(navBar) : null;
+
     const scopes = [
       document.querySelector('.exercise-content'),
       document.querySelector('.testwork'),
@@ -3197,7 +3409,24 @@
       const candidates = Array.from(scope.querySelectorAll(selector));
       for (const el of candidates) {
         if (!isClickableControlEnabled(el)) continue;
-        if (el.closest('header, nav, footer')) continue;
+        if (el.closest('header, nav, footer') && !el.matches('a.nav-btn-right')) continue;
+
+        if (el.tagName === 'A') {
+          const normUrl = parseSameOriginLinkUrl(el);
+          if (normUrl) {
+            if (currentNormalizedUrl && normUrl === currentNormalizedUrl) continue;
+            if (visitedSet && visitedSet.has(normUrl)) continue;
+            if (navBar) {
+              if (el.matches('a.nav-btn-right') && !unansweredNavUrls.has(normUrl)) {
+                continue;
+              }
+              if (answeredNavUrls.has(normUrl)) {
+                continue;
+              }
+            }
+          }
+        }
+
         const label = getControlLabelText(el);
         if (CASE_B_NEXT_REGEX.test(label) && !isForbiddenSubmitControl(el)) {
           return el;
@@ -3266,9 +3495,15 @@
   }
 
   /**
-   * Case B Step 2: Find the next unanswered task link in a test task list.
+   * Case B Step 2: Find the next unanswered task link in the YaKlass test nav bar or test task list.
    */
   function findUnansweredTaskLink(visitedSet, currentNormalizedUrl) {
+    const navBar = getTestExNavBar();
+    if (navBar) {
+      const navLink = findUnansweredTestNavLink(navBar, visitedSet, currentNormalizedUrl);
+      if (navLink) return navLink;
+    }
+
     const taskListSelectors = [
       '.testwork a[href]',
       '[class*="testwork"] a[href]',
@@ -3582,66 +3817,108 @@
           if (!bState.active || autoRunAbortRequested) return;
 
           const nowUrl = normalizePageUrl(window.location.href);
-
-          // 1. Next task / Start / Continue button or link
-          const nextBtn = findNextOrStartButton();
-          if (nextBtn) {
-            const stillActive = await sleepWithCountdown(
-              1500,
-              'navigating',
-              (sec) => `Next task in ${sec}s`,
-              (sec) => `⏳ ${sec}s`
-            );
-            if (!stillActive) return;
-
-            clickControlSafely(nextBtn);
-
-            const aliveAfterNav = await sleepWithCountdown(
-              3500,
-              'navigating',
-              () => 'Loading next task...',
-              () => 'Next…'
-            );
-            if (!aliveAfterNav) return;
-
-            // If SPA updated URL or mounted a new editable task form, continue loop
-            const postClickUrl = normalizePageUrl(window.location.href);
-            if (postClickUrl !== nowUrl || detectActiveTaskForm()) {
-              continue;
-            }
-            return;
-          }
-
-          // 2. Unanswered task link in a test task list
           const visitedSet = new Set(bState.visitedTaskUrls || []);
-          const unansweredLink = findUnansweredTaskLink(visitedSet, nowUrl);
-          if (unansweredLink) {
+          const navBar = getTestExNavBar();
+
+          const navigateToLink = async (linkEl, countdownText, loadingText) => {
             const stillActive = await sleepWithCountdown(
               1500,
               'navigating',
-              (sec) => `Opening task in ${sec}s`,
+              countdownText,
               (sec) => `⏳ ${sec}s`
             );
-            if (!stillActive) return;
+            if (!stillActive) return 'stopped';
 
-            const targetHref = unansweredLink.href;
-            clickControlSafely(unansweredLink);
+            const targetHref = linkEl && linkEl.tagName === 'A' ? linkEl.href : '';
+            clickControlSafely(linkEl);
 
             const aliveAfterNav = await sleepWithCountdown(
               3500,
               'navigating',
-              () => 'Opening task...',
+              () => loadingText,
               () => 'Next…'
             );
-            if (!aliveAfterNav) return;
+            if (!aliveAfterNav) return 'stopped';
 
             const postClickUrl = normalizePageUrl(window.location.href);
             if (postClickUrl !== nowUrl) {
-              continue;
+              return 'continue';
             }
             if (targetHref && /^https?:/i.test(targetHref)) {
               window.location.assign(targetHref);
+              return 'done';
             }
+            if (detectActiveTaskForm()) {
+              return 'continue';
+            }
+            return 'done';
+          };
+
+          // 1. Real YaKlass top task bar `.vs-test.test-ex-nav-v2` navigation
+          if (navBar) {
+            // 1a. Unanswered task links in `.test-ex-nav-v2`
+            const navUnanswered = findUnansweredTestNavLink(navBar, visitedSet, nowUrl);
+            if (navUnanswered) {
+              const res = await navigateToLink(
+                navUnanswered,
+                (sec) => `Opening task in ${sec}s`,
+                'Opening task...'
+              );
+              if (res === 'continue') continue;
+              return;
+            }
+
+            // 1b. Fallback `a.nav-btn-right` ONLY if it points to an unanswered task in `.test-ex-nav-v2`
+            const navNextRight = findFallbackNextBtnRight(navBar, visitedSet, nowUrl);
+            if (navNextRight) {
+              const res = await navigateToLink(
+                navNextRight,
+                (sec) => `Next task in ${sec}s`,
+                'Loading next task...'
+              );
+              if (res === 'continue') continue;
+              return;
+            }
+
+            // 1c. All tasks in `.test-ex-nav-v2` have `.is-answered` -> navigate to Overview ("Список заданий")
+            const justSubmittedHere = Boolean(submittedFromUrl && submittedFromUrl === nowUrl);
+            if (areAllTestNavItemsAnswered(navBar, visitedSet, nowUrl, justSubmittedHere)) {
+              const overviewLink = findTestNavOverviewLink(navBar, nowUrl);
+              if (overviewLink) {
+                const res = await navigateToLink(
+                  overviewLink,
+                  (sec) => `Opening overview in ${sec}s`,
+                  'Opening test overview...'
+                );
+                if (res === 'continue') continue;
+                return;
+              }
+            }
+          }
+
+          // 2. Fallback "Next task" (`a.nav-btn-right` when no `.test-ex-nav-v2` bar) or Start/Continue button
+          const nextBtn =
+            (!navBar ? findFallbackNextBtnRight(null, visitedSet, nowUrl) : null) ||
+            findNextOrStartButton(visitedSet, nowUrl);
+          if (nextBtn) {
+            const res = await navigateToLink(
+              nextBtn,
+              (sec) => `Next task in ${sec}s`,
+              'Loading next task...'
+            );
+            if (res === 'continue') continue;
+            return;
+          }
+
+          // 3. Unanswered task link in a test overview task list
+          const unansweredLink = findUnansweredTaskLink(visitedSet, nowUrl);
+          if (unansweredLink) {
+            const res = await navigateToLink(
+              unansweredLink,
+              (sec) => `Opening task in ${sec}s`,
+              'Opening task...'
+            );
+            if (res === 'continue') continue;
             return;
           }
 
@@ -3650,7 +3927,7 @@
             continue;
           }
 
-          // 3. No unanswered tasks remain
+          // 4. No unanswered tasks remain
           const solvedCount = bState.solvedCount || 0;
           if (bSettings.autoFinishTest === true) {
             const finishBtn = findFinishTestButton();

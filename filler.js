@@ -131,6 +131,13 @@
     return false;
   }
 
+  function isMathJaxFormulaInput(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
+    if (safeMatches(el, '.MathJax_Input, .gxst-formula-textbox')) return true;
+    return Boolean(safeClosest(el, '.MathJax, .MathJax_SVG, .MathJax_Display, .gxst-formula-box-wrap'));
+  }
+
   function isSafeInteractiveFallbackTarget(el) {
     if (!el || isIgnoredTargetElement(el)) return false;
     if (
@@ -139,6 +146,10 @@
       el.hasAttribute('data-qa-drop-id')
     ) {
       return true;
+    }
+    if (isMathJaxFormulaInput(el)) {
+      const type = el.tagName === 'INPUT' ? (el.getAttribute('type') || 'text').toLowerCase() : 'textarea';
+      return type !== 'hidden';
     }
     return (
       el.tagName === 'SELECT' ||
@@ -486,27 +497,104 @@
     return null;
   }
 
-  function findFieldElement(fieldId, answer = null) {
-    if (fieldId === null || fieldId === undefined || fieldId === '') return null;
-    const idStr = String(fieldId);
+  function findByIdOrName(candidateId) {
+    if (!candidateId) return null;
+    const idStr = String(candidateId).trim();
+    if (!idStr) return null;
     const escaped = cssEscape(idStr);
 
+    // 1. Direct DOM reference stored by extractor.js
+    const fieldMap = window.__YK_QA__ && window.__YK_QA__.fieldElementMap;
+    if (fieldMap && typeof fieldMap === 'object') {
+      const mapped = fieldMap[idStr];
+      if (mapped && mapped.isConnected && !isIgnoredTargetElement(mapped)) {
+        return mapped;
+      }
+      if (!idStr.includes('|')) {
+        const mappedTb = fieldMap[`${idStr}|tb`];
+        if (mappedTb && mappedTb.isConnected && !isIgnoredTargetElement(mappedTb)) {
+          return mappedTb;
+        }
+      } else {
+        const baseId = idStr.split('|')[0];
+        const mappedBase = baseId ? fieldMap[baseId] : null;
+        if (mappedBase && mappedBase.isConnected && !isIgnoredTargetElement(mappedBase)) {
+          return mappedBase;
+        }
+      }
+    }
+
+    // 2. Stamped data-qa-field-id
     const direct = safeQuerySelector(document, `[data-qa-field-id="${escaped}"]`);
     if (direct && !isIgnoredTargetElement(direct)) return direct;
+
+    // 3. Direct DOM id (via getElementById and escaped #id selector)
+    const byDomId = document.getElementById(idStr) || safeQuerySelector(document, `#${escaped}`);
+    if (byDomId && isSafeInteractiveFallbackTarget(byDomId)) return byDomId;
+
+    // 4. Match by name attribute using CSS.escape (handles names like "e30r4|tb")
+    const nameMatches = safeQuerySelectorAll(document, `[name="${escaped}"]`).filter(
+      isSafeInteractiveFallbackTarget
+    );
+    if (nameMatches.length > 0) {
+      return nameMatches.find(isMathJaxFormulaInput) || nameMatches[0];
+    }
+
+    // 5. Cross-match YaKlass id <-> name pairs ("e30r4" <-> "e30r4|tb")
+    if (!idStr.includes('|')) {
+      const escapedTb = cssEscape(`${idStr}|tb`);
+      const byTbName = safeQuerySelectorAll(document, `[name="${escapedTb}"]`).filter(
+        isSafeInteractiveFallbackTarget
+      );
+      if (byTbName.length > 0) {
+        return byTbName.find(isMathJaxFormulaInput) || byTbName[0];
+      }
+      const byPrefixMathInput = safeQuerySelector(
+        document,
+        `input.MathJax_Input[name^="${escaped}|"], input.gxst-formula-textbox[name^="${escaped}|"]`
+      );
+      if (byPrefixMathInput && isSafeInteractiveFallbackTarget(byPrefixMathInput)) {
+        return byPrefixMathInput;
+      }
+    } else {
+      const baseId = idStr.split('|')[0];
+      if (baseId) {
+        const escapedBase = cssEscape(baseId);
+        const byBaseQa = safeQuerySelector(document, `[data-qa-field-id="${escapedBase}"]`);
+        if (byBaseQa && !isIgnoredTargetElement(byBaseQa)) return byBaseQa;
+        const byBaseDomId =
+          document.getElementById(baseId) || safeQuerySelector(document, `#${escapedBase}`);
+        if (byBaseDomId && isSafeInteractiveFallbackTarget(byBaseDomId)) return byBaseDomId;
+      }
+    }
+
+    return null;
+  }
+
+  function findFieldElement(fieldId, answer = null) {
+    if (fieldId === null || fieldId === undefined || fieldId === '') return null;
+    const rawStr = String(fieldId).trim();
+    const idStr = rawStr.replace(/^\[INPUT:([^\]]+)\]$/i, '$1').trim() || rawStr;
+    const escaped = cssEscape(idStr);
 
     if (idStr.startsWith('radio_group_') && answer) {
       const radioEl = resolveRadioFromGroupId(idStr, answer);
       if (radioEl && !isIgnoredTargetElement(radioEl)) return radioEl;
     }
 
-    // Defensive fallbacks in case a caller passed a drop/drag/DOM id, while refusing chrome/submit buttons
+    const matched = findByIdOrName(idStr);
+    if (matched) return matched;
+
+    if (rawStr !== idStr) {
+      const rawMatched = findByIdOrName(rawStr);
+      if (rawMatched) return rawMatched;
+    }
+
+    // Defensive fallbacks in case a caller passed a drop/drag id, while refusing chrome/submit buttons
     const dropOrDrag =
       safeQuerySelector(document, `[data-qa-drop-id="${escaped}"]`) ||
       safeQuerySelector(document, `[data-qa-drag-id="${escaped}"]`);
     if (dropOrDrag && !isIgnoredTargetElement(dropOrDrag)) return dropOrDrag;
-
-    const byDomId = document.getElementById(idStr);
-    if (byDomId && isSafeInteractiveFallbackTarget(byDomId)) return byDomId;
 
     return null;
   }
@@ -697,7 +785,7 @@
     try {
       el.dispatchEvent(new FocusEvent(type, { bubbles, cancelable: false, composed: true }));
     } catch {
-      el.dispatchEvent(new Event(type, { bubbles, cancelable: false }));
+      el.dispatchEvent(new Event(type, { bubbles, cancelable: false, composed: true }));
     }
   }
 
@@ -760,7 +848,7 @@
       });
       el.dispatchEvent(evt);
     } catch {
-      const evt = new Event('input', { bubbles: true, cancelable: false });
+      const evt = new Event('input', { bubbles: true, cancelable: false, composed: true });
       try {
         Object.defineProperty(evt, 'inputType', { value: inputType });
         if (data !== null && data !== undefined) {
@@ -842,7 +930,7 @@
     try {
       el.dispatchEvent(new KeyboardEvent(type, init));
     } catch {
-      el.dispatchEvent(new Event(type, { bubbles: true, cancelable: true }));
+      el.dispatchEvent(new Event(type, { bubbles: true, cancelable: true, composed: true }));
     }
   }
 
@@ -971,11 +1059,27 @@
       valueToSet = normalized;
     }
 
+    const isMathJaxInput = isMathJaxFormulaInput(el);
     const lastChar = valueToSet.length > 0 ? valueToSet[valueToSet.length - 1] : '';
-    dispatchInputEvent(el, valueToSet === '' ? 'deleteContentBackward' : 'insertText', valueToSet);
-    dispatchChangeEvent(el);
-    dispatchKeyboardEvent(el, 'keyup', lastChar);
-    triggerBlur(el);
+    if (isMathJaxInput) {
+      dispatchInputEvent(el, valueToSet === '' ? 'deleteContentBackward' : 'insertText', valueToSet);
+      dispatchKeyboardEvent(el, 'keyup', lastChar);
+      dispatchChangeEvent(el);
+      try {
+        if (typeof el.blur === 'function' && document.activeElement === el) {
+          el.blur();
+        }
+      } catch {
+        // Ignore blur errors
+      }
+      dispatchFocusEvent(el, 'blur', true);
+      dispatchFocusEvent(el, 'focusout', true);
+    } else {
+      dispatchInputEvent(el, valueToSet === '' ? 'deleteContentBackward' : 'insertText', valueToSet);
+      dispatchKeyboardEvent(el, 'keyup', lastChar);
+      dispatchChangeEvent(el);
+      triggerBlur(el);
+    }
 
     // Verify populated value (respecting maxlength truncation if present)
     const maxLen = el.maxLength > 0 ? el.maxLength : null;
