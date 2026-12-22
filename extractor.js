@@ -174,6 +174,7 @@
   ].join(', ');
 
   const CUSTOM_DROPDOWN_LIST_SELECTOR = [
+    '.ykl-select__menu',
     '.ykl-select__list',
     '.ykl-select__options',
     '.ykl-select__dropdown',
@@ -278,6 +279,32 @@
     '.gxst-formula-box-wrap textarea',
   ].join(', ');
 
+  const MATHJAX_SELECT_SELECTOR = [
+    'select.MathJax_Input',
+    'select.gxst-formula-select',
+    '.MathJax select',
+    '.MathJax_SVG select',
+    '.MathJax_Display select',
+    '.MathJax_SVG_Display select',
+    '.gxst-formula-box-wrap select',
+  ].join(', ');
+
+  const MATHJAX_CONTROL_SELECTOR = `${MATHJAX_INPUT_SELECTOR}, ${MATHJAX_SELECT_SELECTOR}`;
+
+  function isMathJaxFormulaSelect(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.tagName !== 'SELECT') return false;
+    if (safeMatches(el, '.MathJax_Input, .gxst-formula-select')) {
+      return true;
+    }
+    return Boolean(
+      safeClosest(
+        el,
+        '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display, .gxst-formula-box-wrap'
+      )
+    );
+  }
+
   function isMathJaxFormulaInput(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
@@ -302,6 +329,10 @@
         '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display, .gxst-formula-box-wrap'
       )
     );
+  }
+
+  function isMathJaxFormulaControl(el) {
+    return isMathJaxFormulaInput(el) || isMathJaxFormulaSelect(el);
   }
 
   function hasActiveLayout() {
@@ -333,8 +364,8 @@
       return false;
     }
 
-    const isMathInput = isMathJaxFormulaInput(el);
-    if (!isMathInput && el.getAttribute('aria-hidden') === 'true') {
+    const isMathControl = isMathJaxFormulaControl(el);
+    if (!isMathControl && el.getAttribute('aria-hidden') === 'true') {
       return false;
     }
 
@@ -353,16 +384,22 @@
     return isElementVisible(el);
   }
 
+  function isActiveMathJaxFormulaSelect(el) {
+    if (!isMathJaxFormulaSelect(el)) return false;
+    if (el.disabled === true) return false;
+    return isElementVisible(el);
+  }
+
   /**
    * Returns true if an element is explicitly hidden via attributes or inline/computed CSS.
-   * Never hides a MathJax formula input or a container wrapping one solely because of
+   * Never hides a MathJax formula input/select or a container wrapping one solely because of
    * `aria-hidden="true"`, ancestor `height: 0px`, or `clip: rect(...)`.
    */
   function isExplicitlyHidden(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) {
       return false;
     }
-    if (isMathJaxFormulaInput(el)) {
+    if (isMathJaxFormulaControl(el)) {
       return !isElementVisible(el);
     }
     if (el.hidden) {
@@ -381,8 +418,8 @@
       }
     }
     if (el.getAttribute('aria-hidden') === 'true') {
-      // Do not hide a MathJax container/wrapper that holds active formula inputs
-      if (typeof el.querySelector === 'function' && el.querySelector(MATHJAX_INPUT_SELECTOR)) {
+      // Do not hide a MathJax container/wrapper that holds active formula inputs or selects
+      if (typeof el.querySelector === 'function' && el.querySelector(MATHJAX_CONTROL_SELECTOR)) {
         return false;
       }
       return true;
@@ -405,14 +442,14 @@
 
   function normalizeInlineText(str) {
     return String(str || '')
-      .replace(/\u00A0/g, ' ')
+      .replace(/[\u00A0\u202F\u2007]/g, ' ')
       .replace(/[\u200B-\u200D\uFEFF]/g, '')
       .replace(/[ \t\r\n]+/g, ' ');
   }
 
   function normalizeBlockText(raw) {
     const cleaned = String(raw || '')
-      .replace(/\u00A0/g, ' ')
+      .replace(/[\u00A0\u202F\u2007]/g, ' ')
       .replace(/[\u200B-\u200D\uFEFF]/g, '')
       .replace(/\r\n?/g, '\n');
 
@@ -443,6 +480,7 @@
     const attrs = [
       'data-qa-field-id',
       'data-qa-select-wrapper',
+      'data-qa-select-id',
       'data-qa-drag-id',
       'data-qa-drop-id',
       'data-qa-media-id',
@@ -663,8 +701,8 @@
       if (idVal) return idVal;
     }
     const tag = (node.localName || node.tagName || '').toLowerCase();
-    if (tag === 'input' || tag === 'textarea') {
-      const type = (node.getAttribute('type') || 'text').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      const type = tag === 'input' ? (node.getAttribute('type') || 'text').toLowerCase() : tag;
       if (type !== 'hidden') {
         const idVal =
           (node.getAttribute('id') || '').trim() ||
@@ -684,7 +722,7 @@
       try {
         if (
           node.querySelector(
-            '.ykl-input, .MathJax_Input, .gxst-formula-textbox, input:not([type="hidden"]), textarea'
+            '.ykl-input, .MathJax_Input, .gxst-formula-textbox, .gxst-formula-select, input:not([type="hidden"]), textarea, select'
           )
         ) {
           return true;
@@ -1116,24 +1154,33 @@
     const directSelectors = [
       `input#${escaped}`,
       `textarea#${escaped}`,
+      `select#${escaped}`,
       `input[name="${escaped}"]`,
       `textarea[name="${escaped}"]`,
+      `select[name="${escaped}"]`,
       `input[data-id="${escaped}"]`,
+      `select[data-id="${escaped}"]`,
     ];
     if (!idStr.includes('|')) {
       const escapedTb = cssEscape(`${idStr}|tb`);
       directSelectors.push(`input[name="${escapedTb}"]`);
+      const escapedDd = cssEscape(`${idStr}|dd`);
+      directSelectors.push(`select[name="${escapedDd}"]`);
     } else {
       const baseId = idStr.split('|')[0];
       if (baseId) {
-        directSelectors.push(`input#${cssEscape(baseId)}`, `textarea#${cssEscape(baseId)}`);
+        directSelectors.push(
+          `input#${cssEscape(baseId)}`,
+          `textarea#${cssEscape(baseId)}`,
+          `select#${cssEscape(baseId)}`
+        );
       }
     }
 
     for (const sel of directSelectors) {
       try {
         const found = root.querySelector(sel);
-        if (found && isMathJaxFormulaInput(found)) {
+        if (found && isMathJaxFormulaControl(found)) {
           return found;
         }
       } catch {
@@ -1143,20 +1190,21 @@
 
     // Fallback: document.getElementById constrained to root
     const byId = document.getElementById(idStr);
-    if (byId && root.contains(byId) && isMathJaxFormulaInput(byId)) {
+    if (byId && root.contains(byId) && isMathJaxFormulaControl(byId)) {
       return byId;
     }
 
-    // Fallback: scan MathJax inputs inside root by id / name / prefix
+    // Fallback: scan MathJax inputs/selects inside root by id / name / prefix
     try {
-      const allMathInputs = root.querySelectorAll(MATHJAX_INPUT_SELECTOR);
-      for (const inp of allMathInputs) {
+      const allMathControls = root.querySelectorAll(MATHJAX_CONTROL_SELECTOR);
+      for (const inp of allMathControls) {
         const inpId = (inp.id || '').trim();
         const inpName = (inp.getAttribute('name') || '').trim();
         if (
           inpId === idStr ||
           inpName === idStr ||
           inpName === `${idStr}|tb` ||
+          inpName === `${idStr}|dd` ||
           inpName.startsWith(`${idStr}|`) ||
           (idStr.includes('|') && inpId === idStr.split('|')[0])
         ) {
@@ -1193,7 +1241,7 @@
       }
       if (current.hasFormulaBoxWrap || current.hasMmlInputScript) {
         try {
-          return Boolean(container.querySelector(MATHJAX_INPUT_SELECTOR));
+          return Boolean(container.querySelector(MATHJAX_CONTROL_SELECTOR));
         } catch {
           return false;
         }
@@ -2466,16 +2514,100 @@
     return null;
   }
 
+  const DROPDOWN_INTERNAL_ELEMENT_SELECTOR = [
+    'select',
+    'button',
+    'input[type="hidden"]',
+    '[role="listbox"]',
+    '[role="option"]',
+    '[role="combobox"]',
+    '[role="button"]',
+    CUSTOM_DROPDOWN_TRIGGER_SELECTOR,
+    CUSTOM_DROPDOWN_LIST_SELECTOR,
+    CUSTOM_DROPDOWN_OPTION_SELECTOR,
+  ].join(', ');
+
+  function isDropdownInternalElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (safeMatches(el, DROPDOWN_INTERNAL_ELEMENT_SELECTOR)) return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (/\b(?:ykl|gxs|custom)-select__/.test(cls)) return true;
+    return false;
+  }
+
+  /**
+   * Returns true if `el` contains `.gxs-text` or any non-whitespace visible text /
+   * prose elements outside of dropdown widget internals (`<select>`, `.ykl-select__*`,
+   * trigger buttons, `[role="listbox"]`, options, etc.).
+   * Prevents ever mistaking a sentence container `<div>` for a custom dropdown wrapper
+   * and prevents text serialization from deleting surrounding task prose.
+   */
+  function hasNonDropdownContent(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+
+    const stack = Array.from(el.childNodes);
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node) continue;
+
+      if (node.nodeType === Node.TEXT_NODE) {
+        const text = normalizeInlineText(node.nodeValue || '').trim();
+        if (text.length > 0) {
+          return true;
+        }
+        continue;
+      }
+
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      if (isIgnoredElement(node) || isExplicitlyHidden(node)) continue;
+      if (isDropdownInternalElement(node)) continue;
+
+      if (safeMatches(node, '.gxs-text')) {
+        return true;
+      }
+      if (
+        node.tagName === 'P' ||
+        node.tagName === 'LI' ||
+        node.tagName === 'TABLE' ||
+        node.tagName === 'H1' ||
+        node.tagName === 'H2' ||
+        node.tagName === 'H3' ||
+        node.tagName === 'H4' ||
+        node.tagName === 'H5' ||
+        node.tagName === 'H6'
+      ) {
+        return true;
+      }
+      if (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA') {
+        continue;
+      }
+
+      for (const child of node.childNodes) {
+        stack.push(child);
+      }
+    }
+
+    return false;
+  }
+
   function getCustomDropdownKind(el, container) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return null;
     if (el === container) return null;
     const tag = el.tagName;
     if (tag === 'FORM' || tag === 'BODY' || tag === 'MAIN' || tag === 'SELECT') return null;
 
-    if (safeMatches(el, '.ykl-select')) return 'ykl-select';
-    if (safeMatches(el, '.gxs-select')) return 'gxs-select';
-    if (safeMatches(el, '.custom-select')) return 'custom-select';
-    if (safeMatches(el, '[data-custom-select]')) return 'custom-select';
+    if (safeMatches(el, '.ykl-select')) {
+      return hasNonDropdownContent(el) ? null : 'ykl-select';
+    }
+    if (safeMatches(el, '.gxs-select')) {
+      return hasNonDropdownContent(el) ? null : 'gxs-select';
+    }
+    if (safeMatches(el, '.custom-select')) {
+      return hasNonDropdownContent(el) ? null : 'custom-select';
+    }
+    if (safeMatches(el, '[data-custom-select]')) {
+      return hasNonDropdownContent(el) ? null : 'custom-select';
+    }
 
     if ((el.getAttribute('role') || '').toLowerCase() === 'combobox') {
       if (tag === 'INPUT') {
@@ -2489,21 +2621,32 @@
       return 'combobox';
     }
 
-    // Generic custom dropdown container heuristic: holds a trigger + an options list/options
+    // Generic custom dropdown container heuristic: must be a tight widget wrapper,
+    // NEVER a sentence/question ancestor wrapping a known dropdown or sibling task prose.
     if (
       tag === 'TABLE' ||
       tag === 'THEAD' ||
       tag === 'TBODY' ||
       tag === 'TFOOT' ||
       tag === 'TR' ||
+      tag === 'TD' ||
+      tag === 'TH' ||
       tag === 'UL' ||
       tag === 'OL' ||
+      tag === 'LI' ||
+      tag === 'P' ||
       tag === 'SECTION' ||
       tag === 'ARTICLE' ||
       tag === 'FIELDSET'
     ) {
       return null;
     }
+
+    // Never hijack an ancestor of a real `.ykl-select` / `.gxs-select` / `.custom-select` widget
+    if (el.querySelector(CUSTOM_DROPDOWN_WRAPPER_SELECTOR)) return null;
+
+    // Never hijack an element containing `.gxs-text` or any text outside dropdown internals
+    if (hasNonDropdownContent(el)) return null;
 
     const triggers = el.querySelectorAll(CUSTOM_DROPDOWN_TRIGGER_SELECTOR);
     if (triggers.length !== 1) return null;
@@ -2774,14 +2917,23 @@
         return null;
       };
 
-      // 1. Register inputs referenced in MathML (preserves exact formula order and data-id mapping)
+      // 1. Register inputs & selects referenced in MathML (preserves exact formula order and data-id mapping)
       if (Array.isArray(inputIds)) {
         for (const expectedId of inputIds) {
           const inp = findInScopes(expectedId);
-          if (inp && !registeredElements.has(inp) && isActiveMathJaxFormulaInput(inp)) {
+          if (!inp || registeredElements.has(inp)) continue;
+          if (isActiveMathJaxFormulaInput(inp)) {
             const preferredId = (inp.id || expectedId || inp.getAttribute('name') || '').trim();
             const fid = registerTextOrNumberField(inp, {
               isMathJaxInput: true,
+              preferredFieldId: preferredId,
+              formulaContext: formulaText,
+            });
+            registeredIds.push(fid);
+          } else if (isActiveMathJaxFormulaSelect(inp)) {
+            const preferredId = (inp.id || expectedId || inp.getAttribute('name') || '').trim();
+            const fid = registerDropdownField(inp, null, {
+              isMathJaxSelect: true,
               preferredFieldId: preferredId,
               formulaContext: formulaText,
             });
@@ -2790,19 +2942,28 @@
         }
       }
 
-      // 2. Catch any additional active MathJax inputs nested directly inside `mathEl`
+      // 2. Catch any additional active MathJax inputs or selects nested directly inside `mathEl`
       if (mathEl && typeof mathEl.querySelectorAll === 'function') {
         let nested = [];
         try {
-          nested = Array.from(mathEl.querySelectorAll(MATHJAX_INPUT_SELECTOR));
+          nested = Array.from(mathEl.querySelectorAll(MATHJAX_CONTROL_SELECTOR));
         } catch {
           nested = [];
         }
         for (const inp of nested) {
-          if (!registeredElements.has(inp) && isActiveMathJaxFormulaInput(inp)) {
+          if (registeredElements.has(inp)) continue;
+          if (isActiveMathJaxFormulaInput(inp)) {
             const preferredId = (inp.id || inp.getAttribute('name') || '').trim();
             const fid = registerTextOrNumberField(inp, {
               isMathJaxInput: true,
+              preferredFieldId: preferredId,
+              formulaContext: formulaText,
+            });
+            registeredIds.push(fid);
+          } else if (isActiveMathJaxFormulaSelect(inp)) {
+            const preferredId = (inp.id || inp.getAttribute('name') || '').trim();
+            const fid = registerDropdownField(inp, null, {
+              isMathJaxSelect: true,
               preferredFieldId: preferredId,
               formulaContext: formulaText,
             });
@@ -2907,14 +3068,16 @@
           }
         }
 
-        const nestedInputs = Array.from(el.querySelectorAll(MATHJAX_INPUT_SELECTOR)).filter(
-          isActiveMathJaxFormulaInput
+        const nestedControls = Array.from(el.querySelectorAll(MATHJAX_CONTROL_SELECTOR)).filter(
+          (ctrl) => isActiveMathJaxFormulaInput(ctrl) || isActiveMathJaxFormulaSelect(ctrl)
         );
-        if (nestedInputs.length > 0) {
+        if (nestedControls.length > 0) {
           const rawFallbackText = normalizeInlineText(el.textContent || '').trim();
           const registeredIds = registerInputs
             ? registerInputsForMathFormula(el, [], rawFallbackText)
-            : nestedInputs.map((inp) => (inp.id || inp.getAttribute('name') || '').trim()).filter(Boolean);
+            : nestedControls
+                .map((inp) => (inp.id || inp.getAttribute('name') || '').trim())
+                .filter(Boolean);
           const markers = registeredIds.map((id) => `[INPUT:${id}]`).join(' ');
           return rawFallbackText ? `${rawFallbackText} ${markers}`.trim() : markers;
         }
@@ -3214,9 +3377,95 @@
       return rawCandidates;
     }
 
-    function registerDropdownField(rootEl, customWrapperKind = null) {
-      const fieldId = nextFieldId();
+    /**
+     * Extract the surrounding sentence for a dropdown widget from its nearest
+     * enclosing sentence block (`div, p, li, tr, td`), replacing the dropdown
+     * widget itself (and any sibling controls) with `___`.
+     */
+    function extractSurroundingSentenceForDropdown(anchorEl) {
+      if (!anchorEl || !anchorEl.parentElement) return '';
+      const sentenceBlock = safeClosest(
+        anchorEl.parentElement,
+        'div, p, li, tr, td, dd, dt, blockquote, figcaption'
+      );
+      if (!sentenceBlock) return '';
+      if (sentenceBlock !== container && !container.contains(sentenceBlock)) return '';
+
+      const localConsumed = new WeakSet();
+      const parts = [];
+
+      function walkSentence(node) {
+        if (!node || localConsumed.has(node)) return;
+        if (node === anchorEl) {
+          parts.push(' ___ ');
+          return;
+        }
+        if (node.nodeType === Node.TEXT_NODE) {
+          parts.push(getNormalizedTextNodeValue(node));
+          return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+        if (isIgnoredElement(node)) return;
+
+        if (
+          safeMatches(node, CUSTOM_DROPDOWN_WRAPPER_SELECTOR) ||
+          node.tagName === 'SELECT' ||
+          node.tagName === 'TEXTAREA' ||
+          (node.tagName === 'INPUT' &&
+            !['hidden', 'submit', 'button', 'reset', 'image'].includes(
+              (node.getAttribute('type') || 'text').toLowerCase()
+            ))
+        ) {
+          parts.push(' ___ ');
+          return;
+        }
+
+        if (node.tagName === 'BR') {
+          parts.push(' ');
+          return;
+        }
+        if (mediaDiscovery.idByElement.has(node)) {
+          parts.push(`[IMAGE: ${mediaDiscovery.idByElement.get(node)}]`);
+          return;
+        }
+        const mathResult = trySerializeMathNode(node, localConsumed);
+        if (mathResult !== null) {
+          parts.push(mathResult);
+          return;
+        }
+        if (isExplicitlyHidden(node)) return;
+
+        for (const child of node.childNodes) {
+          walkSentence(child);
+        }
+      }
+
+      walkSentence(sentenceBlock);
+      const text = normalizeInlineText(parts.join(''))
+        .replace(/\s+([.,;:!?])/g, '$1')
+        .trim();
+      if (!text || text === '___') return '';
+      if (sentenceBlock === container && text.length > 320) return '';
+      return text.length > 360 ? `${text.slice(0, 357).trim()}...` : text;
+    }
+
+    function registerDropdownField(rootEl, customWrapperKind = null, opts = {}) {
+      // If called directly on a <select> nested inside a tight `.ykl-select` widget,
+      // attach attributes strictly to `.ykl-select` (never to a sentence parent <div>).
+      if (rootEl && rootEl.tagName === 'SELECT' && !opts.isMathJaxSelect) {
+        const yklWrap = safeClosest(rootEl, '.ykl-select');
+        if (yklWrap && yklWrap !== container && !hasNonDropdownContent(yklWrap)) {
+          rootEl = yklWrap;
+          customWrapperKind = customWrapperKind || 'ykl-select';
+        }
+      }
+
+      if (registeredElements.has(rootEl)) {
+        return rootEl.getAttribute('data-qa-field-id') || '';
+      }
+
       const isCustom = Boolean(customWrapperKind);
+      const isMathSelect = Boolean(opts.isMathJaxSelect) || isMathJaxFormulaSelect(rootEl);
 
       const selectEl =
         rootEl.tagName === 'SELECT' ? rootEl : findAssociatedHiddenSelect(rootEl, consumedNodes);
@@ -3224,10 +3473,40 @@
         isCustom && rootEl.tagName !== 'SELECT' ? rootEl.querySelector('input[type="hidden"]') : null;
       const linkedListbox = isCustom ? findLinkedListboxForDropdown(rootEl) : null;
 
+      let fieldId;
+      if (isMathSelect) {
+        const preferred = String(
+          opts.preferredFieldId ||
+            (selectEl && selectEl.id) ||
+            rootEl.id ||
+            (selectEl && selectEl.getAttribute('name')) ||
+            ''
+        ).trim();
+        fieldId = preferred && !fieldById.has(preferred) ? preferred : nextFieldId();
+      } else {
+        fieldId = nextFieldId();
+      }
+
       // Mark primary element once and consume all linked/nested dropdown internals to prevent duplication
       rootEl.setAttribute('data-qa-field-id', fieldId);
+      registeredElements.add(rootEl);
+      consumedNodes.add(rootEl);
+      fieldElementMap[fieldId] = rootEl;
+      if (selectEl) {
+        registeredElements.add(selectEl);
+        if (selectEl !== rootEl) {
+          selectEl.setAttribute('data-qa-select-id', fieldId);
+        }
+        if (selectEl.id && !fieldElementMap[selectEl.id]) {
+          fieldElementMap[selectEl.id] = rootEl;
+        }
+        const selName = (selectEl.getAttribute('name') || '').trim();
+        if (selName && !fieldElementMap[selName]) {
+          fieldElementMap[selName] = rootEl;
+        }
+      }
       if (isCustom) {
-        rootEl.setAttribute('data-qa-select-wrapper', customWrapperKind);
+        rootEl.setAttribute('data-qa-select-wrapper', 'custom-dropdown');
       }
       if (selectEl && selectEl !== rootEl) {
         consumedNodes.add(selectEl);
@@ -3347,8 +3626,31 @@
           rootEl.getAttribute('aria-disabled') === 'true' ||
           safeMatches(rootEl, '.disabled, .is-disabled')
       );
-      const label =
+      let label =
         (selectEl ? findAssociatedLabelText(selectEl) : '') || findAssociatedLabelText(rootEl);
+      const formulaContext = typeof opts.formulaContext === 'string' ? opts.formulaContext.trim() : '';
+      if (formulaContext) {
+        if (!label) {
+          label = `Formula: ${formulaContext}`;
+        } else if (!label.includes(formulaContext)) {
+          label = `${label} (Formula: ${formulaContext})`;
+        }
+      }
+
+      const sentenceContext = !formulaContext
+        ? extractSurroundingSentenceForDropdown(rootEl)
+        : '';
+      if (!label && sentenceContext) {
+        label = sentenceContext;
+      }
+
+      const context = { before: '', after: '' };
+      if (formulaContext) {
+        context.formula = formulaContext;
+      }
+      if (sentenceContext) {
+        context.sentence = sentenceContext;
+      }
 
       selectFieldMap[fieldId] = {
         fieldId,
@@ -3373,9 +3675,12 @@
         hasHiddenInput: Boolean(hiddenInputEl),
         options,
         label,
-        context: { before: '', after: '' },
+        context,
         disabled,
       };
+      if (isMathSelect) {
+        field.isMathJaxSelect = true;
+      }
 
       fields.push(field);
       fieldById.set(fieldId, field);
@@ -3837,7 +4142,7 @@
         return '';
       }
 
-      // 2b. Standalone MathJax formula inputs (e.g. inside .gxst-formula-box-wrap without .MathJax)
+      // 2b. Standalone MathJax formula inputs & selects (e.g. inside .gxst-formula-box-wrap without .MathJax)
       if (isMathJaxFormulaInput(node)) {
         if (!isActiveMathJaxFormulaInput(node)) {
           return '';
@@ -3846,11 +4151,20 @@
         return `[INPUT:${fieldId}]`;
       }
 
+      if (isMathJaxFormulaSelect(node)) {
+        if (!isActiveMathJaxFormulaSelect(node)) {
+          return '';
+        }
+        const fieldId = registerDropdownField(node, null, { isMathJaxSelect: true });
+        return `[[${fieldId}]]`;
+      }
+
       // 3. Custom dropdown widgets (`.ykl-select`, `[role="combobox"]`, `.gxs-select`, `.custom-select`,
-      //    or containers holding a trigger + options list). Registered ONCE and linked to any
+      //    or tight containers holding a trigger + options list). Registered ONCE and linked to any
       //    underlying hidden `<select>` / `<input type="hidden">`.
+      //    Safety guard: NEVER collapse an element that contains `.gxs-text` or non-dropdown prose.
       const customDropdownKind = getCustomDropdownKind(node, container);
-      if (customDropdownKind) {
+      if (customDropdownKind && !hasNonDropdownContent(node)) {
         const fieldId = registerDropdownField(node, customDropdownKind);
         return `[[${fieldId}]]`;
       }
@@ -3981,24 +4295,27 @@
     const rawPrompt = walkChildren(container, { inTableCell: false });
     const promptText = normalizeBlockText(rawPrompt);
 
-    // Safety net: ensure no active MathJax / formula-box input inside `container` was missed
+    // Safety net: ensure no active MathJax / formula-box input or select inside `container` was missed
     try {
-      const strayMathInputs = container.querySelectorAll(MATHJAX_INPUT_SELECTOR);
-      for (const inp of strayMathInputs) {
-        if (registeredElements.has(inp)) continue;
-        if (isInsideIgnoredChrome(inp, container)) continue;
-        if (!isActiveMathJaxFormulaInput(inp)) continue;
+      const strayMathControls = container.querySelectorAll(MATHJAX_CONTROL_SELECTOR);
+      for (const ctrl of strayMathControls) {
+        if (registeredElements.has(ctrl)) continue;
+        if (isInsideIgnoredChrome(ctrl, container)) continue;
+
+        const isInput = isActiveMathJaxFormulaInput(ctrl);
+        const isSelect = !isInput && isActiveMathJaxFormulaSelect(ctrl);
+        if (!isInput && !isSelect) continue;
 
         let formulaContext = '';
         const mathFrame = safeClosest(
-          inp,
+          ctrl,
           '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display'
         );
         const pairedScript = mathFrame ? findPairedMathJaxScript(mathFrame) : null;
         if (pairedScript && isMathMLScript(pairedScript)) {
           formulaContext = serializeMathMLString(pairedScript.textContent || '').text;
         } else {
-          const wrap = safeClosest(inp, '.gxst-formula-box-wrap');
+          const wrap = safeClosest(ctrl, '.gxst-formula-box-wrap');
           if (wrap) {
             const mml = Array.from(wrap.querySelectorAll('script[type]')).find(isMathMLScript);
             if (mml) {
@@ -4007,10 +4324,17 @@
           }
         }
 
-        registerTextOrNumberField(inp, {
-          isMathJaxInput: true,
-          formulaContext,
-        });
+        if (isInput) {
+          registerTextOrNumberField(ctrl, {
+            isMathJaxInput: true,
+            formulaContext,
+          });
+        } else if (isSelect) {
+          registerDropdownField(ctrl, null, {
+            isMathJaxSelect: true,
+            formulaContext,
+          });
+        }
       }
     } catch {
       // Ignore query errors
@@ -4050,7 +4374,7 @@
       const nextNewline = promptText.indexOf('\n', endIdx);
       const lineEnd = nextNewline === -1 ? promptText.length : nextNewline;
 
-      const windowChars = match[2] ? 60 : 40;
+      const windowChars = target.type === 'select' ? 160 : match[2] ? 60 : 40;
       const beforeRaw = promptText.slice(Math.max(lineStart, startIdx - windowChars), startIdx);
       const afterRaw = promptText.slice(endIdx, Math.min(lineEnd, endIdx + windowChars));
 
@@ -4084,6 +4408,235 @@
   }
 
   // ---------------------------------------------------------------------------
+  // 4b. Structured Task Diagnostics
+  // ---------------------------------------------------------------------------
+
+  const ANSWERED_DOM_TEXT_REGEX =
+    /ваш\s+ответ|правильный\s+ответ|выполнено|ответ\s+засчитан|задание\s+выполнено/i;
+
+  function extractTaskPos() {
+    const itemPosEl = document.getElementById('itempos');
+    if (itemPosEl) {
+      const raw = normalizeInlineText(itemPosEl.textContent || '').trim();
+      const cleaned = raw.replace(/^№\s*/i, '').replace(/[.:]+$/, '').trim();
+      if (cleaned) return cleaned;
+    }
+
+    const currentNavItem = document.querySelector('.test-ex-nav-v2__item.is-current');
+    if (currentNavItem) {
+      const link = currentNavItem.querySelector('a.test-ex-nav-v2__link') || currentNavItem;
+      const raw = normalizeInlineText(link.textContent || '').trim();
+      const cleaned = raw.replace(/^№\s*/i, '').replace(/[.:]+$/, '').trim();
+      if (cleaned) return cleaned;
+    }
+
+    try {
+      const url = new URL(window.location.href);
+      const exPos = (url.searchParams.get('exercisePosition') || '').trim();
+      if (exPos) return exPos;
+    } catch {
+      // Ignore URL parse errors
+    }
+
+    return '';
+  }
+
+  function hasVisibleEnabledSubmitButton(container) {
+    const isUsableBtn = (btn) => {
+      if (!btn || btn.nodeType !== Node.ELEMENT_NODE) return false;
+      if (btn.disabled === true || btn.getAttribute('aria-disabled') === 'true') return false;
+      if (btn.classList && (btn.classList.contains('disabled') || btn.classList.contains('ui-state-disabled'))) {
+        return false;
+      }
+      return isElementVisibleForCandidate(btn) && isElementVisible(btn);
+    };
+
+    const canonicalBtn =
+      document.querySelector('form.taskForm .task-buttons #submitAnswerBtn') ||
+      document.querySelector('form.taskForm #submitAnswerBtn') ||
+      document.getElementById('submitAnswerBtn');
+    if (canonicalBtn && isUsableBtn(canonicalBtn)) {
+      return true;
+    }
+
+    const scope =
+      document.querySelector('form.taskForm') ||
+      container ||
+      document.querySelector('#taskhtml');
+    if (!scope || typeof scope.querySelectorAll !== 'function') {
+      return false;
+    }
+
+    const submitCandidates = scope.querySelectorAll('button[type="submit"], input[type="submit"]');
+    for (const btn of submitCandidates) {
+      if (isUsableBtn(btn)) {
+        const txt = normalizeInlineText(btn.value || btn.textContent || '').trim();
+        if (!/завершить|закончить|отмена|назад|выход|сбросить/i.test(txt)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function countMatchingInContainer(container, selector, filterFn = null) {
+    if (!container || typeof container.querySelectorAll !== 'function') return 0;
+    let nodes;
+    try {
+      nodes = Array.from(container.querySelectorAll(selector));
+    } catch {
+      return 0;
+    }
+    let count = 0;
+    for (const node of nodes) {
+      if (isInsideIgnoredChrome(node, container)) continue;
+      if (filterFn && !filterFn(node)) continue;
+      count++;
+    }
+    return count;
+  }
+
+  function collectTaskDiagnostics(container, extracted, pageTitle) {
+    const hasTaskContainer = Boolean(container);
+    const hasSubmitButton = hasVisibleEnabledSubmitButton(container);
+    const taskPos = extractTaskPos();
+    const isCurrentNavAnswered = Boolean(
+      document.querySelector('.test-ex-nav-v2__item.is-current.is-answered')
+    );
+
+    if (!container) {
+      return {
+        hasTaskContainer: false,
+        hasSubmitButton,
+        isAlreadyAnsweredDom: isCurrentNavAnswered,
+        rawInputCount: 0,
+        rawSelectCount: 0,
+        rawTextareaCount: 0,
+        rawContentEditableCount: 0,
+        iframeCount: 0,
+        canvasCount: 0,
+        inlineSvgCount: 0,
+        imageCount: 0,
+        mathJaxInputCount: 0,
+        mathJaxSelectCount: 0,
+        hasDragDrop: false,
+        pageTitle: pageTitle || '',
+        taskPos,
+      };
+    }
+
+    const rawInputSelector =
+      'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"])';
+    const rawInputCount = countMatchingInContainer(container, rawInputSelector);
+    const nativeSelectCount = countMatchingInContainer(container, 'select');
+    const standaloneCustomSelectCount = countMatchingInContainer(
+      container,
+      '.ykl-select, .gxs-select, .custom-select, [role="combobox"]',
+      (el) => el.tagName !== 'SELECT' && !el.querySelector('select')
+    );
+    const rawSelectCount = nativeSelectCount + standaloneCustomSelectCount;
+    const rawTextareaCount = countMatchingInContainer(container, 'textarea');
+    const rawContentEditableCount = countMatchingInContainer(
+      container,
+      '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], .mq-editable-field, math-field'
+    );
+    const iframeCount = countMatchingInContainer(container, 'iframe');
+    const canvasCount = countMatchingInContainer(container, 'canvas');
+    const inlineSvgCount = countMatchingInContainer(container, 'svg', (svg) => {
+      if (svg.parentElement && safeClosest(svg.parentElement, 'svg')) return false;
+      if (isEmptySvgSpriteContainer(svg)) return false;
+      if (isRedundantMathRenderedSvg(svg, container)) return false;
+      return true;
+    });
+    const imageCount = countMatchingInContainer(container, 'img');
+    const mathJaxInputCount = countMatchingInContainer(container, MATHJAX_INPUT_SELECTOR);
+    const mathJaxSelectCount = countMatchingInContainer(container, MATHJAX_SELECT_SELECTOR);
+
+    const hasDragDropDom =
+      countMatchingInContainer(
+        container,
+        '.gxs-dnd-field, .gxs-dnd-option, [draggable="true"], .ui-sortable, .ui-droppable'
+      ) > 0;
+    const hasDragDrop = Boolean(
+      hasDragDropDom ||
+        (extracted && Array.isArray(extracted.dragItems) && extracted.dragItems.length > 0) ||
+        (extracted && Array.isArray(extracted.dropZones) && extracted.dropZones.length > 0)
+    );
+
+    const hasEnabledEditableControl = (() => {
+      try {
+        const controls = container.querySelectorAll(
+          `${rawInputSelector}, textarea, select, .ykl-select, .gxs-select, .custom-select, [role="combobox"], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], .mq-editable-field, math-field, .gxs-dnd-field, .gxs-dnd-option, [draggable="true"], .ui-sortable, .ui-droppable`
+        );
+        for (const ctrl of controls) {
+          if (isInsideIgnoredChrome(ctrl, container)) continue;
+          if (ctrl.disabled === true || ctrl.readOnly === true) continue;
+          if (ctrl.getAttribute('aria-disabled') === 'true') continue;
+          if (
+            ctrl.classList &&
+            (ctrl.classList.contains('disabled') ||
+              ctrl.classList.contains('ui-state-disabled') ||
+              ctrl.classList.contains('readonly'))
+          ) {
+            continue;
+          }
+          if (isMathJaxFormulaControl(ctrl)) {
+            if (isElementVisible(ctrl)) return true;
+            continue;
+          }
+          if (ctrl.tagName === 'SELECT') {
+            if (isElementVisibleForCandidate(ctrl)) return true;
+            const wrap = safeClosest(ctrl, CUSTOM_DROPDOWN_WRAPPER_SELECTOR);
+            if (wrap && isElementVisibleForCandidate(wrap)) return true;
+            continue;
+          }
+          if (isElementVisibleForCandidate(ctrl)) {
+            return true;
+          }
+        }
+      } catch {
+        // Ignore query errors
+      }
+      return false;
+    })();
+
+    const containerText = normalizeInlineText(container.textContent || '');
+    const pageTextHint =
+      ANSWERED_DOM_TEXT_REGEX.test(containerText) ||
+      ANSWERED_DOM_TEXT_REGEX.test(
+        normalizeInlineText(
+          (document.querySelector('.exercise-content, form.taskForm, .taskbody')?.textContent || '').slice(
+            0,
+            4000
+          )
+        )
+      );
+
+    const isAlreadyAnsweredDom = Boolean(
+      isCurrentNavAnswered || (!hasSubmitButton && !hasEnabledEditableControl && pageTextHint)
+    );
+
+    return {
+      hasTaskContainer,
+      hasSubmitButton,
+      isAlreadyAnsweredDom,
+      rawInputCount,
+      rawSelectCount,
+      rawTextareaCount,
+      rawContentEditableCount,
+      iframeCount,
+      canvasCount,
+      inlineSvgCount,
+      imageCount,
+      mathJaxInputCount,
+      mathJaxSelectCount,
+      hasDragDrop,
+      pageTitle: pageTitle || '',
+      taskPos,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // 5. Main Public Entrypoint
   // ---------------------------------------------------------------------------
 
@@ -4098,7 +4651,8 @@
    *   dragItems: Array<Record<string, unknown>>,
    *   dropZones: Array<Record<string, unknown>>,
    *   mediaItems: Array<Record<string, unknown>>,
-   *   containerFound: boolean
+   *   containerFound: boolean,
+   *   taskDiagnostics: Record<string, unknown>
    * }>}
    */
   async function extractTaskContext(options = {}) {
@@ -4118,6 +4672,7 @@
     const pageTitle = extractPageTitle(container);
 
     if (!container) {
+      const taskDiagnostics = collectTaskDiagnostics(null, null, pageTitle);
       return {
         pageTitle,
         promptText: '',
@@ -4126,6 +4681,7 @@
         dropZones: [],
         mediaItems: [],
         containerFound: false,
+        taskDiagnostics,
       };
     }
 
@@ -4164,6 +4720,12 @@
     // Step 3: Rasterize SVGs/canvases and harvest images asynchronously (after DOM markers are stamped)
     const mediaItems = await extractMediaFromDiscovery(mediaDiscovery, container);
 
+    const taskDiagnostics = collectTaskDiagnostics(
+      container,
+      { fields, dragItems, dropZones },
+      pageTitle
+    );
+
     return {
       pageTitle,
       promptText,
@@ -4172,6 +4734,7 @@
       dropZones,
       mediaItems,
       containerFound: true,
+      taskDiagnostics,
     };
   }
 

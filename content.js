@@ -15,14 +15,42 @@
   const LAST_ANSWER_NOTE_STORAGE_KEY = 'qaLastAnswerNote';
   const AUTORUN_SETTINGS_STORAGE_KEY = 'qaAutoRunSettings';
   const AUTORUN_STATE_STORAGE_KEY = 'qaAutoRun';
+  const SOLVED_TASKS_STORAGE_KEY = 'qaSolvedTasksByTest';
+  const SETTINGS_UI_STATE_STORAGE_KEY = 'qaSettingsUiState';
+  const DEFAULT_FETCHED_MODELS_STORAGE_KEY = 'qaFetchedModels';
+  const PROVIDER_ORDER = [
+    'gemini',
+    'mistral',
+    'openrouter',
+    'groq',
+    'nvidia',
+    'github',
+    'deepseek',
+    'anthropic',
+    'custom',
+  ];
+  const VALID_SETTINGS_TABS = new Set(['providers', 'autorun', 'budget', 'logs']);
+  const SOLVED_TASKS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
   const AUTORUN_EXPIRE_MS = 2 * 60 * 60 * 1000; // 2 hours
   const MAX_VISIBLE_LOGS = 12;
+  const VOLATILE_TASK_QUERY_PARAMS = new Set([
+    'previousitemid',
+    'fromexerciseposition',
+    'fromdirection',
+    'edueventtype',
+    'c',
+  ]);
   const DEFAULT_AUTORUN_SETTINGS = Object.freeze({
     minSec: 15,
     maxSec: 35,
     maxPerMin: 4,
     stopOnFillError: true,
     autoFinishTest: false,
+    maxApiRetryRounds: 7,
+    baseRetryDelaySec: 30,
+    maxRetryDelaySec: 420,
+    retryBackoffMultiplier: 1.8,
+    skipUnsolvableTasks: true,
   });
   const DEFAULT_AUTORUN_STATE = Object.freeze({
     active: false,
@@ -36,6 +64,9 @@
     visitedTaskUrls: [],
     lastSubmittedUrl: '',
     sameUrlRetries: 0,
+    apiRetryRound: 0,
+    lastAllApiError: '',
+    failedTaskList: [],
   });
   const VALID_AUTORUN_PHASES = new Set([
     'idle',
@@ -44,7 +75,9 @@
     'delay_wait',
     'submitting',
     'navigating',
+    'api_retry_wait',
     'finished',
+    'finished_with_errors',
     'stopped',
   ]);
   const DEFAULT_BUDGET = Object.freeze({
@@ -73,13 +106,30 @@
   let isCardOpen = false;
   let activeCardTab = 'answer'; // 'answer' | 'log'
   let currentBudget = { ...DEFAULT_BUDGET };
-  let currentProfilesStore = { profiles: [], activeProfileId: '' };
+  let currentProfilesStore = { profiles: [], activeProfileId: '', disableAutoSwitch: false };
   let currentLogs = [];
   let currentAutoRunSettings = { ...DEFAULT_AUTORUN_SETTINGS };
   let currentAutoRun = { ...DEFAULT_AUTORUN_STATE };
   let lastAnswerNote = null; // Persisted qaLastAnswerNote synced with chrome.storage.local
   let logIndicatorLevel = ''; // '' | 'warn' | 'error'
   let toastHideTimer = null;
+
+  // On-page Settings Panel state
+  let isSettingsOpen = false;
+  let activeSettingsTab = 'providers'; // 'providers' | 'autorun' | 'budget' | 'logs'
+  let fetchedModelsStorageKey = DEFAULT_FETCHED_MODELS_STORAGE_KEY;
+  let providerPresets = {};
+  let presetsLoaded = false;
+  let presetsLoadingPromise = null;
+  let fetchedModelsByProvider = {};
+  let solvedTasksByTest = {};
+  let editingProfileId = null;
+  let settingsTickerTimer = null;
+  let settingsStatusTimer = null;
+  let settingsDraggedPosition = null; // { left, top } once dragged
+  let settingsConfirmResetSolved = false;
+  let settingsFormBaseUrlExpanded = true;
+  const expandedSettingsLogIds = new Set();
 
   /** @type {Record<string, HTMLElement | HTMLButtonElement | null>} */
   const ui = {
@@ -88,6 +138,7 @@
     triggerBtn: null,
     iconWrap: null,
     btnLabel: null,
+    settingsToggleBtn: null,
     autoRunBtn: null,
     autoRunPill: null,
     budgetBadge: null,
@@ -104,12 +155,102 @@
     toastMsg: null,
     toastActionBtn: null,
     toastCloseBtn: null,
+    alertBanner: null,
+    alertHeadline: null,
+    alertReason: null,
+    alertDiag: null,
+    alertOpenNoteBtn: null,
+    alertStopBtn: null,
+    alertCloseBtn: null,
     card: null,
     cardTitle: null,
     cardCloseBtn: null,
     tabAnswerBtn: null,
     tabLogBtn: null,
     cardBody: null,
+    settingsPanel: null,
+    settingsHeader: null,
+    settingsHeaderDot: null,
+    settingsHeaderActive: null,
+    settingsStatusMsg: null,
+    settingsCloseBtn: null,
+    settingsTabBtns: null,
+    settingsTabPanes: null,
+    // Providers tab
+    spActiveDot: null,
+    spActiveLabel: null,
+    spNextProviderBtn: null,
+    spProvidersCountBadge: null,
+    spLockAutoSwitchCb: null,
+    spLockAutoSwitchPill: null,
+    spEnableAllBtn: null,
+    spResetStatusesBtn: null,
+    spAddProviderBtn: null,
+    spProvidersListView: null,
+    spProvidersList: null,
+    spProvidersEmptyState: null,
+    spProviderForm: null,
+    spProviderFormTitle: null,
+    spCancelProviderTopBtn: null,
+    spCancelProviderBtn: null,
+    spSaveProviderBtn: null,
+    spFormProviderType: null,
+    spFormProviderName: null,
+    spFormApiKey: null,
+    spProviderKeyHint: null,
+    spProviderKeyLink: null,
+    spToggleFormKeyBtn: null,
+    spFormBaseUrl: null,
+    spFormBaseUrlInputWrap: null,
+    spFormBaseUrlCollapsedHint: null,
+    spFormBaseUrlPreview: null,
+    spExpandBaseUrlBtn: null,
+    spToggleBaseUrlBtn: null,
+    spFormModelSelect: null,
+    spFormSelectedModelPreview: null,
+    spFormFetchModelsBtn: null,
+    spFormCustomModelInput: null,
+    spFormFetchStatus: null,
+    spFormReasoningLevel: null,
+    spFormSupportsVision: null,
+    spFormInputPrice: null,
+    spFormOutputPrice: null,
+    spFormErrorHint: null,
+    // Auto-Run tab
+    spAutoRunToggleBtn: null,
+    spAutoRunStatusBadge: null,
+    spAutoRunMinSec: null,
+    spAutoRunMaxSec: null,
+    spAutoRunMaxPerMin: null,
+    spAutoRunMaxApiRetryRounds: null,
+    spAutoRunBaseRetryDelaySec: null,
+    spAutoRunMaxRetryDelaySec: null,
+    spAutoRunRetrySchedulePreview: null,
+    spAutoRunStopOnFillError: null,
+    spAutoRunAutoFinishTest: null,
+    spAutoRunSkipUnsolvableTasks: null,
+    spAutoRunMemorySummary: null,
+    spResetSolvedBtn: null,
+    spResetSolvedConfirmWrap: null,
+    spResetSolvedConfirmYesBtn: null,
+    spResetSolvedConfirmCancelBtn: null,
+    // Budget tab
+    spRemainingDisplay: null,
+    spResetSpentBtn: null,
+    spBudgetProgressBar: null,
+    spBudgetProgressFill: null,
+    spTotalSpentDisplay: null,
+    spRequestCountDisplay: null,
+    spLastCostDisplay: null,
+    spRemainingBudgetInput: null,
+    spTotalBudgetInput: null,
+    spSaveBudgetBtn: null,
+    spBudgetErrorHint: null,
+    // Logs tab
+    spLogsCountBadge: null,
+    spCopyLogsBtn: null,
+    spClearLogsBtn: null,
+    spLogsConsole: null,
   };
 
   // ---------------------------------------------------------------------------
@@ -195,17 +336,21 @@
     }
 
     ui.budgetBadge.title = `Remaining API budget: ${formatBalanceUsd(remaining)} / ${formatBalanceUsd(totalBudget)}`;
+    if (isSettingsOpen) {
+      renderSettingsBudget();
+    }
   }
 
   function getActiveProfile(store) {
     const profiles = Array.isArray(store?.profiles) ? store.profiles : [];
     if (profiles.length === 0) return null;
+    const enabledProfiles = profiles.filter((p) => p && p.enabled !== false);
+    if (enabledProfiles.length === 0) return null;
     const activeId = typeof store?.activeProfileId === 'string' ? store.activeProfileId : '';
     return (
-      (activeId ? profiles.find((p) => p && p.id === activeId) : null) ||
-      profiles.find((p) => p && p.enabled && p.apiKey) ||
-      profiles.find((p) => p && p.enabled) ||
-      profiles[0] ||
+      (activeId ? enabledProfiles.find((p) => p.id === activeId) : null) ||
+      enabledProfiles.find((p) => p.apiKey && String(p.apiKey).trim()) ||
+      enabledProfiles[0] ||
       null
     );
   }
@@ -233,40 +378,59 @@
   }
 
   function renderProviderChip(store) {
-    const src = store && typeof store === 'object' ? store : { profiles: [], activeProfileId: '' };
+    const src =
+      store && typeof store === 'object'
+        ? store
+        : { profiles: [], activeProfileId: '', disableAutoSwitch: false };
     currentProfilesStore = {
       profiles: Array.isArray(src.profiles) ? src.profiles : [],
       activeProfileId: typeof src.activeProfileId === 'string' ? src.activeProfileId : '',
+      disableAutoSwitch: src.disableAutoSwitch === true,
     };
 
-    if (!ui.providerChip || !ui.providerChipLabel) return;
+    if (ui.providerChip && ui.providerChipLabel) {
+      const isLocked = currentProfilesStore.disableAutoSwitch === true;
+      const active = getActiveProfile(currentProfilesStore);
+      ui.providerChip.classList.remove('cooldown', 'invalid', 'empty', 'locked');
 
-    const active = getActiveProfile(currentProfilesStore);
-    ui.providerChip.classList.remove('cooldown', 'invalid', 'empty');
+      if (!active) {
+        ui.providerChipLabel.textContent = '⚠ No Active API';
+        ui.providerChip.title =
+          currentProfilesStore.profiles.length === 0
+            ? 'No provider configured. Open Settings to add one.'
+            : 'All providers are disabled. Enable at least one in Settings.';
+        ui.providerChip.classList.add('empty');
+      } else {
+        const name = active.name || active.providerType || 'Provider';
+        const model = active.model || 'unknown';
+        const shortName = getShortProviderLabel(name);
+        ui.providerChipLabel.textContent = isLocked ? `🔒 ${shortName}` : shortName;
+        if (isLocked) {
+          ui.providerChip.classList.add('locked');
+        }
 
-    if (!active) {
-      ui.providerChipLabel.textContent = 'No API';
-      ui.providerChip.title = 'No provider configured. Open popup to add one.';
-      ui.providerChip.classList.add('empty');
-      return;
+        const lockSuffix = isLocked ? ' [LOCKED: no auto-switch]' : '';
+        const status = active.status || 'idle';
+        if (status === 'cooldown') {
+          ui.providerChip.classList.add('cooldown');
+          ui.providerChip.title = `${name} • ${model} (cooldown)${lockSuffix}`;
+        } else if (status === 'invalid') {
+          ui.providerChip.classList.add('invalid');
+          ui.providerChip.title = `${name} • ${model} (invalid key)${lockSuffix}`;
+        } else if (!active.apiKey) {
+          ui.providerChip.classList.add('empty');
+          ui.providerChip.title = `${name} • ${model} (no API key)${lockSuffix}`;
+        } else {
+          ui.providerChip.title = `${name} • ${model}${lockSuffix}`;
+        }
+      }
     }
 
-    const name = active.name || active.providerType || 'Provider';
-    const model = active.model || 'unknown';
-    ui.providerChipLabel.textContent = getShortProviderLabel(name);
-
-    const status = active.status || 'idle';
-    if (status === 'cooldown') {
-      ui.providerChip.classList.add('cooldown');
-      ui.providerChip.title = `${name} • ${model} (cooldown)`;
-    } else if (status === 'invalid') {
-      ui.providerChip.classList.add('invalid');
-      ui.providerChip.title = `${name} • ${model} (invalid key)`;
-    } else if (!active.apiKey) {
-      ui.providerChip.classList.add('empty');
-      ui.providerChip.title = `${name} • ${model} (no API key)`;
-    } else {
-      ui.providerChip.title = `${name} • ${model}`;
+    if (isSettingsOpen) {
+      renderSettingsHeaderActive();
+      renderSettingsActiveStrip();
+      renderSettingsProvidersList();
+      updateSettingsTicker();
     }
   }
 
@@ -360,12 +524,65 @@
         ? src.autoFinishTest
         : DEFAULT_AUTORUN_SETTINGS.autoFinishTest;
 
+    const hasMaxRetries =
+      src.maxApiRetryRounds !== undefined &&
+      src.maxApiRetryRounds !== null &&
+      src.maxApiRetryRounds !== '' &&
+      typeof src.maxApiRetryRounds !== 'boolean';
+    const rawMaxRetries = hasMaxRetries ? Number(src.maxApiRetryRounds) : NaN;
+    const maxApiRetryRounds = Number.isFinite(rawMaxRetries)
+      ? Math.min(15, Math.max(1, Math.floor(rawMaxRetries)))
+      : DEFAULT_AUTORUN_SETTINGS.maxApiRetryRounds;
+
+    const hasBaseDelay =
+      src.baseRetryDelaySec !== undefined &&
+      src.baseRetryDelaySec !== null &&
+      src.baseRetryDelaySec !== '' &&
+      typeof src.baseRetryDelaySec !== 'boolean';
+    const rawBaseDelay = hasBaseDelay ? Number(src.baseRetryDelaySec) : NaN;
+    const baseRetryDelaySec = Number.isFinite(rawBaseDelay)
+      ? Math.min(300, Math.max(5, Math.round(rawBaseDelay)))
+      : DEFAULT_AUTORUN_SETTINGS.baseRetryDelaySec;
+
+    const hasMaxDelay =
+      src.maxRetryDelaySec !== undefined &&
+      src.maxRetryDelaySec !== null &&
+      src.maxRetryDelaySec !== '' &&
+      typeof src.maxRetryDelaySec !== 'boolean';
+    const rawMaxDelay = hasMaxDelay ? Number(src.maxRetryDelaySec) : NaN;
+    const maxRetryDelaySec = Math.max(
+      baseRetryDelaySec,
+      Number.isFinite(rawMaxDelay)
+        ? Math.min(1800, Math.max(30, Math.round(rawMaxDelay)))
+        : DEFAULT_AUTORUN_SETTINGS.maxRetryDelaySec
+    );
+
+    const hasMult =
+      src.retryBackoffMultiplier !== undefined &&
+      src.retryBackoffMultiplier !== null &&
+      src.retryBackoffMultiplier !== '' &&
+      typeof src.retryBackoffMultiplier !== 'boolean';
+    const rawMult = hasMult ? Number(src.retryBackoffMultiplier) : NaN;
+    const retryBackoffMultiplier = Number.isFinite(rawMult)
+      ? Math.round(Math.min(5, Math.max(1, rawMult)) * 100) / 100
+      : DEFAULT_AUTORUN_SETTINGS.retryBackoffMultiplier;
+
+    const skipUnsolvableTasks =
+      typeof src.skipUnsolvableTasks === 'boolean'
+        ? src.skipUnsolvableTasks
+        : DEFAULT_AUTORUN_SETTINGS.skipUnsolvableTasks;
+
     return {
       minSec,
       maxSec,
       maxPerMin,
       stopOnFillError,
       autoFinishTest,
+      maxApiRetryRounds,
+      baseRetryDelaySec,
+      maxRetryDelaySec,
+      retryBackoffMultiplier,
+      skipUnsolvableTasks,
     };
   }
 
@@ -412,6 +629,22 @@
       Number.isFinite(Number(src.sameUrlRetries)) && Number(src.sameUrlRetries) >= 0
         ? Math.floor(Number(src.sameUrlRetries))
         : 0;
+    const apiRetryRound =
+      Number.isFinite(Number(src.apiRetryRound)) && Number(src.apiRetryRound) >= 0
+        ? Math.floor(Number(src.apiRetryRound))
+        : 0;
+    const lastAllApiError = typeof src.lastAllApiError === 'string' ? src.lastAllApiError : '';
+    const failedTaskList = Array.isArray(src.failedTaskList)
+      ? src.failedTaskList
+          .filter((item) => item && typeof item === 'object' && typeof item.taskKey === 'string')
+          .map((item) => ({
+            taskKey: String(item.taskKey),
+            pos: String(item.pos ?? ''),
+            title: String(item.title ?? ''),
+            reasonCode: String(item.reasonCode ?? ''),
+            message: String(item.message ?? ''),
+          }))
+      : [];
 
     const requestTimestamps = Array.isArray(src.requestTimestamps)
       ? src.requestTimestamps
@@ -438,12 +671,19 @@
       visitedTaskUrls,
       lastSubmittedUrl,
       sameUrlRetries,
+      apiRetryRound,
+      lastAllApiError,
+      failedTaskList,
     };
   }
 
   function renderAutoRunControls(state, overrideDetailText = null) {
     const normalized = normalizeAutoRunState(state);
     currentAutoRun = normalized;
+
+    if (ui.alertStopBtn) {
+      ui.alertStopBtn.classList.toggle('hidden', !normalized.active);
+    }
 
     if (!ui.autoRunBtn || !ui.autoRunPill) return;
 
@@ -453,7 +693,7 @@
       ui.autoRunBtn.title = 'Start multi-page Auto-Run';
       ui.autoRunBtn.setAttribute('aria-pressed', 'false');
       ui.autoRunPill.classList.add('hidden');
-      ui.autoRunPill.classList.remove('rpm');
+      ui.autoRunPill.classList.remove('rpm', 'retry-wait');
       ui.autoRunPill.textContent = '';
       return;
     }
@@ -466,7 +706,8 @@
     const isWorkingOnNext =
       normalized.phase === 'rpm_wait' ||
       normalized.phase === 'solving' ||
-      normalized.phase === 'delay_wait';
+      normalized.phase === 'delay_wait' ||
+      normalized.phase === 'api_retry_wait';
     const displayNum = isWorkingOnNext
       ? normalized.solvedCount + 1
       : Math.max(1, normalized.solvedCount);
@@ -479,6 +720,9 @@
           : 0;
       if (normalized.phase === 'rpm_wait') {
         detail = remSec > 0 ? `RPM ${remSec}s` : 'RPM wait';
+      } else if (normalized.phase === 'api_retry_wait') {
+        const roundTag = normalized.apiRetryRound > 0 ? ` ${normalized.apiRetryRound}/${currentAutoRunSettings.maxApiRetryRounds}` : '';
+        detail = remSec > 0 ? `RETRY${roundTag} • ${remSec}s` : `RETRY${roundTag}`;
       } else if (normalized.phase === 'delay_wait') {
         detail = remSec > 0 ? `⏳ ${remSec}s` : '⏳ 0s';
       } else if (normalized.phase === 'solving') {
@@ -492,11 +736,17 @@
       }
     }
 
-    ui.autoRunPill.textContent = `#${displayNum} • ${detail}`;
+    ui.autoRunPill.textContent =
+      normalized.phase === 'api_retry_wait' ? detail : `#${displayNum} • ${detail}`;
     ui.autoRunPill.classList.remove('hidden');
     ui.autoRunPill.classList.toggle('rpm', normalized.phase === 'rpm_wait');
+    ui.autoRunPill.classList.toggle('retry-wait', normalized.phase === 'api_retry_wait');
     ui.autoRunPill.title =
       normalized.statusText || `Auto-Run active (${normalized.solvedCount} solved)`;
+    if (isSettingsOpen) {
+      renderSettingsAutoRunControls();
+      updateSettingsTicker();
+    }
   }
 
   async function loadInitialStorage() {
@@ -509,6 +759,9 @@
           LAST_ANSWER_NOTE_STORAGE_KEY,
           AUTORUN_SETTINGS_STORAGE_KEY,
           AUTORUN_STATE_STORAGE_KEY,
+          SOLVED_TASKS_STORAGE_KEY,
+          SETTINGS_UI_STATE_STORAGE_KEY,
+          fetchedModelsStorageKey,
         ]);
         renderBudgetBadge(stored ? stored[BUDGET_STORAGE_KEY] : DEFAULT_BUDGET);
         renderProviderChip(stored ? stored[PROFILES_STORAGE_KEY] : null);
@@ -517,6 +770,16 @@
         currentAutoRunSettings = normalizeAutoRunSettings(
           stored ? stored[AUTORUN_SETTINGS_STORAGE_KEY] : null
         );
+        solvedTasksByTest = normalizeSolvedMemoryMapLocal(
+          stored ? stored[SOLVED_TASKS_STORAGE_KEY] : null
+        );
+        fetchedModelsByProvider = normalizeFetchedModelsMap(
+          stored ? stored[fetchedModelsStorageKey] : null
+        );
+        const uiState = stored ? stored[SETTINGS_UI_STATE_STORAGE_KEY] : null;
+        if (uiState && typeof uiState.activeTab === 'string' && VALID_SETTINGS_TABS.has(uiState.activeTab)) {
+          activeSettingsTab = uiState.activeTab;
+        }
         const rawAutoRun = stored ? stored[AUTORUN_STATE_STORAGE_KEY] : null;
         const normalizedAutoRun = normalizeAutoRunState(rawAutoRun);
         if (isRawAutoRunExpired(rawAutoRun)) {
@@ -525,6 +788,9 @@
         renderAutoRunControls(normalizedAutoRun);
         if (isCardOpen) {
           renderCardContent();
+        }
+        if (isSettingsOpen) {
+          syncSettingsPanelAll(true);
         }
         return;
       }
@@ -535,6 +801,8 @@
     renderProviderChip(null);
     currentLogs = [];
     currentAutoRunSettings = { ...DEFAULT_AUTORUN_SETTINGS };
+    solvedTasksByTest = {};
+    fetchedModelsByProvider = {};
     renderAutoRunControls(DEFAULT_AUTORUN_STATE);
   }
 
@@ -627,6 +895,18 @@
     );
   }
 
+  function createGearIcon(size = 14) {
+    return createSvgIcon(
+      [
+        { tag: 'circle', cx: '12', cy: '12', r: '3' },
+        {
+          d: 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 .99-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
+        },
+      ],
+      size
+    );
+  }
+
   // ---------------------------------------------------------------------------
   // Shadow DOM Widget Styles
   // ---------------------------------------------------------------------------
@@ -660,8 +940,132 @@
 
     .yk-card,
     .yk-toast,
+    .yk-alert-banner,
     .yk-pill {
       pointer-events: auto;
+    }
+
+    /* Prominent UPPERCASE Failure Alert Banner (no auto-dismiss) */
+    .yk-alert-banner {
+      width: min(460px, calc(100vw - 36px));
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 12px 14px;
+      background: #0f172a;
+      color: #f8fafc;
+      border: 3px solid #ef4444;
+      border-radius: 12px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(239, 68, 68, 0.35);
+      z-index: 2147483647;
+      animation: yk-slide-up 150ms ease-out;
+    }
+
+    .yk-alert-banner.warning {
+      border-color: #f59e0b;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(245, 158, 11, 0.35);
+    }
+
+    .yk-alert-banner.hidden {
+      display: none;
+    }
+
+    .yk-alert-headline {
+      font-size: 13px;
+      font-weight: 800;
+      line-height: 1.35;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: #ffffff;
+      word-break: break-word;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .yk-alert-reason {
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1.35;
+      letter-spacing: 0.025em;
+      text-transform: uppercase;
+      color: #fca5a5;
+      word-break: break-word;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .yk-alert-banner.warning .yk-alert-reason {
+      color: #fde68a;
+    }
+
+    .yk-alert-diag {
+      padding: 7px 9px;
+      border-radius: 7px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.4;
+      color: #e2e8f0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 120px;
+      overflow-y: auto;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .yk-alert-diag.hidden {
+      display: none;
+    }
+
+    .yk-alert-actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    .yk-alert-btn {
+      appearance: none;
+      border: 1px solid rgba(248, 250, 252, 0.28);
+      background: rgba(255, 255, 255, 0.12);
+      color: #ffffff;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+
+    .yk-alert-btn:hover {
+      background: rgba(255, 255, 255, 0.22);
+      border-color: rgba(248, 250, 252, 0.55);
+    }
+
+    .yk-alert-btn.primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+    }
+
+    .yk-alert-btn.primary:hover {
+      background: #1d4ed8;
+    }
+
+    .yk-alert-btn.danger {
+      background: #dc2626;
+      border-color: #ef4444;
+    }
+
+    .yk-alert-btn.danger:hover {
+      background: #b91c1c;
+    }
+
+    .yk-alert-btn.hidden {
+      display: none;
     }
 
     /* Collapsible Output / Info Card */
@@ -1389,6 +1793,12 @@
       border-color: #fde68a;
     }
 
+    .yk-autorun-pill.retry-wait {
+      background: #fef2f2;
+      color: #b91c1c;
+      border-color: #fca5a5;
+    }
+
     .yk-autorun-pill.hidden {
       display: none;
     }
@@ -1462,9 +1872,13 @@
       font-weight: 600;
       color: #1e293b;
       white-space: nowrap;
-      max-width: 108px;
+      max-width: 138px;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    .yk-provider-chip.locked {
+      color: #92400e;
     }
 
     .yk-provider-chip.cooldown {
@@ -1603,6 +2017,1450 @@
         transform: translateY(0);
       }
     }
+
+    /* ---------- Settings Toggle Button on Pill Bar ---------- */
+    .yk-settings-btn {
+      appearance: none;
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #334155;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease;
+    }
+
+    .yk-settings-btn:hover {
+      background: #e2e8f0;
+      border-color: #94a3b8;
+      color: #0f172a;
+    }
+
+    .yk-settings-btn.active {
+      background: #eff6ff;
+      border-color: #93c5fd;
+      color: #1d4ed8;
+    }
+
+    .yk-settings-btn:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: 2px;
+    }
+
+    /* ---------- On-Page Draggable Settings Panel ---------- */
+    .yk-sp-panel {
+      position: fixed;
+      right: 18px;
+      bottom: 70px;
+      width: 440px;
+      max-width: calc(100vw - 24px);
+      max-height: 76vh;
+      display: flex;
+      flex-direction: column;
+      background: #ffffff;
+      color: #0f172a;
+      border: 1px solid #cbd5e1;
+      border-radius: 12px;
+      box-shadow: 0 20px 48px rgba(15, 23, 42, 0.24), 0 4px 12px rgba(15, 23, 42, 0.12);
+      z-index: 2147483647;
+      overflow: hidden;
+      pointer-events: auto;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif;
+      font-size: 12.5px;
+      line-height: 1.38;
+      animation: yk-slide-up 140ms ease-out;
+    }
+
+    .yk-sp-panel.hidden {
+      display: none !important;
+    }
+
+    .yk-sp-panel .yk-sp-hidden {
+      display: none !important;
+    }
+
+    .yk-sp-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 10px 9px 12px;
+      background: #0f172a;
+      color: #f8fafc;
+      border-bottom: 1px solid #1e293b;
+      cursor: grab;
+      user-select: none;
+      -webkit-user-select: none;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-header.dragging {
+      cursor: grabbing;
+    }
+
+    .yk-sp-header-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .yk-sp-title {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-header-active {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #e2e8f0;
+      overflow: hidden;
+    }
+
+    .yk-sp-header-active-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .yk-sp-header-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-status-msg {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #6ee7b7;
+      max-width: 130px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      opacity: 0;
+      transition: opacity 150ms ease;
+    }
+
+    .yk-sp-status-msg.visible {
+      opacity: 1;
+    }
+
+    .yk-sp-status-msg.warn {
+      color: #fcd34d;
+    }
+
+    .yk-sp-status-msg.error {
+      color: #fca5a5;
+    }
+
+    .yk-sp-close-btn {
+      appearance: none;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: #cbd5e1;
+      font-size: 17px;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+
+    .yk-sp-close-btn:hover {
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+    }
+
+    .yk-sp-tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 2px;
+      padding: 6px 8px 0;
+      background: #f8fafc;
+      border-bottom: 1px solid #e2e8f0;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-tab-btn {
+      appearance: none;
+      border: none;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: #64748b;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 6px 6px 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+      border-radius: 6px 6px 0 0;
+    }
+
+    .yk-sp-tab-btn:hover {
+      color: #0f172a;
+      background: rgba(15, 23, 42, 0.03);
+    }
+
+    .yk-sp-tab-btn.active {
+      color: #2563eb;
+      border-bottom-color: #2563eb;
+      background: #ffffff;
+    }
+
+    .yk-sp-body {
+      padding: 10px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: #f1f5f9;
+      flex: 1 1 auto;
+      min-height: 0;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .yk-sp-pane {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .yk-sp-card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .yk-sp-active-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 9px;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      border-radius: 8px;
+    }
+
+    .yk-sp-active-strip-info {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .yk-sp-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: #94a3b8;
+    }
+
+    .yk-sp-dot.ok,
+    .yk-sp-dot.active {
+      background: #059669;
+      box-shadow: 0 0 0 2px rgba(5, 150, 105, 0.22);
+    }
+
+    .yk-sp-dot.cooldown {
+      background: #d97706;
+    }
+
+    .yk-sp-dot.invalid {
+      background: #dc2626;
+    }
+
+    .yk-sp-active-prefix {
+      font-size: 11px;
+      font-weight: 700;
+      color: #1e40af;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-active-text {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #0f172a;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .yk-sp-section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .yk-sp-title-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .yk-sp-section-title {
+      margin: 0;
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.055em;
+      color: #64748b;
+    }
+
+    .yk-sp-count-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      height: 16px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: #f1f5f9;
+      color: #475569;
+      font-size: 10px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .yk-sp-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .yk-sp-test-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 7px;
+      border-radius: 7px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+    }
+
+    .yk-sp-lock-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #334155;
+      cursor: pointer;
+      user-select: none;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+
+    .yk-sp-lock-pill input[type="checkbox"] {
+      margin: 0;
+      width: 13px;
+      height: 13px;
+      accent-color: #d97706;
+      cursor: pointer;
+    }
+
+    .yk-sp-lock-pill.is-locked {
+      background: #fffbeb;
+      border-color: #f59e0b;
+      color: #92400e;
+    }
+
+    /* Buttons */
+    .yk-sp-panel button {
+      font-family: inherit;
+    }
+
+    .yk-sp-primary-btn {
+      height: 29px;
+      padding: 0 11px;
+      border: 1px solid #2563eb;
+      border-radius: 7px;
+      background: #2563eb;
+      color: #ffffff;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+
+    .yk-sp-primary-btn:hover:not(:disabled) {
+      background: #1d4ed8;
+      border-color: #1d4ed8;
+    }
+
+    .yk-sp-secondary-btn {
+      height: 29px;
+      padding: 0 9px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #f8fafc;
+      color: #0f172a;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 120ms ease;
+    }
+
+    .yk-sp-secondary-btn:hover:not(:disabled) {
+      background: #e2e8f0;
+    }
+
+    .yk-sp-accent-btn {
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid #bfdbfe;
+      border-radius: 5px;
+      background: #eff6ff;
+      color: #2563eb;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .yk-sp-accent-btn:hover:not(:disabled) {
+      background: #dbeafe;
+      border-color: #93c5fd;
+    }
+
+    .yk-sp-subtle-btn {
+      height: 24px;
+      padding: 0 7px;
+      border: 1px solid #e2e8f0;
+      border-radius: 5px;
+      background: #f8fafc;
+      color: #475569;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .yk-sp-subtle-btn:hover:not(:disabled) {
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+
+    .yk-sp-subtle-btn.danger-hover:hover:not(:disabled) {
+      background: #fef2f2;
+      border-color: #fecaca;
+      color: #dc2626;
+    }
+
+    .yk-sp-chip-btn {
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid #bfdbfe;
+      border-radius: 999px;
+      background: #ffffff;
+      color: #2563eb;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-chip-btn:hover:not(:disabled) {
+      background: #2563eb;
+      color: #ffffff;
+    }
+
+    .yk-sp-danger-btn {
+      height: 24px;
+      padding: 0 7px;
+      border: 1px solid #fecaca;
+      border-radius: 5px;
+      background: #dc2626;
+      color: #ffffff;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .yk-sp-danger-btn:hover:not(:disabled) {
+      background: #b91c1c;
+    }
+
+    .yk-sp-text-danger-btn {
+      padding: 2px 6px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: #dc2626;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .yk-sp-text-danger-btn:hover:not(:disabled) {
+      background: #fef2f2;
+    }
+
+    .yk-sp-link-btn {
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: #2563eb;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .yk-sp-link-btn:hover {
+      text-decoration: underline;
+    }
+
+    .yk-sp-panel button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    /* Inputs & Form */
+    .yk-sp-panel label {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #475569;
+    }
+
+    .yk-sp-panel input[type="text"],
+    .yk-sp-panel input[type="password"],
+    .yk-sp-panel input[type="number"],
+    .yk-sp-panel select {
+      width: 100%;
+      height: 29px;
+      padding: 0 8px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #0f172a;
+      font-size: 11.5px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 120ms ease, box-shadow 120ms ease;
+    }
+
+    .yk-sp-panel input:focus,
+    .yk-sp-panel select:focus {
+      border-color: #2563eb;
+      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
+    }
+
+    .yk-sp-panel input:disabled,
+    .yk-sp-panel select:disabled {
+      background: #f1f5f9;
+      color: #64748b;
+      cursor: not-allowed;
+    }
+
+    /* Providers List */
+    .yk-sp-providers-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 280px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      padding-right: 1px;
+    }
+
+    .yk-sp-empty {
+      padding: 16px 10px;
+      text-align: center;
+      font-size: 11.5px;
+      color: #64748b;
+      background: #f8fafc;
+      border: 1px dashed #cbd5e1;
+      border-radius: 7px;
+    }
+
+    .yk-sp-provider-row {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 6px 7px;
+      border: 1px solid #e2e8f0;
+      border-left: 3px solid transparent;
+      border-radius: 7px;
+      background: #ffffff;
+    }
+
+    .yk-sp-provider-row:hover {
+      border-color: #cbd5e1;
+      background: #fafcff;
+    }
+
+    .yk-sp-provider-row.is-active {
+      border-color: #bfdbfe;
+      border-left-color: #2563eb;
+      background: #f6faff;
+    }
+
+    .yk-sp-provider-row.is-disabled {
+      opacity: 0.56;
+      background: #f8fafc;
+      border-style: dashed;
+      border-color: #cbd5e1;
+    }
+
+    .yk-sp-provider-main {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .yk-sp-switch {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      width: 30px;
+      height: 17px;
+      padding: 0;
+      border-radius: 999px;
+      border: 1px solid #94a3b8;
+      background: #cbd5e1;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 140ms ease, border-color 140ms ease;
+    }
+
+    .yk-sp-switch::after {
+      content: '';
+      position: absolute;
+      left: 2px;
+      top: 50%;
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.25);
+      transform: translateY(-50%);
+      transition: transform 140ms ease;
+    }
+
+    .yk-sp-switch.is-on {
+      background: #10b981;
+      border-color: #059669;
+    }
+
+    .yk-sp-switch.is-on::after {
+      transform: translate(13px, -50%);
+    }
+
+    .yk-sp-switch:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: 1px;
+    }
+
+    .yk-sp-cb {
+      margin: 0;
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+      accent-color: #2563eb;
+      cursor: pointer;
+    }
+
+    .yk-sp-prio-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-prio-btn {
+      width: 16px;
+      height: 12px;
+      padding: 0;
+      border: 1px solid #e2e8f0;
+      border-radius: 3px;
+      background: #f8fafc;
+      color: #475569;
+      font-size: 7.5px;
+      line-height: 1;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .yk-sp-prio-btn:hover:not(:disabled) {
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+
+    .yk-sp-provider-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .yk-sp-line-top,
+    .yk-sp-line-bottom {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .yk-sp-provider-name {
+      font-size: 12px;
+      font-weight: 700;
+      color: #0f172a;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .yk-sp-vision-icon {
+      font-size: 10.5px;
+      line-height: 1;
+      flex-shrink: 0;
+      cursor: help;
+    }
+
+    .yk-sp-masked-key {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 9.5px;
+      color: #64748b;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-masked-key.missing {
+      color: #dc2626;
+      font-weight: 700;
+    }
+
+    .yk-sp-model-badge {
+      display: inline-block;
+      max-width: 195px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: #f1f5f9;
+      border: 1px solid #e2e8f0;
+      color: #334155;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 9.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .yk-sp-reasoning-badge {
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: #f5f3ff;
+      border: 1px solid #ddd6fe;
+      color: #6d28d9;
+      font-size: 9px;
+      font-weight: 700;
+      text-transform: uppercase;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-provider-actions {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-status-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 17px;
+      padding: 0 5px;
+      border-radius: 999px;
+      font-size: 9px;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .yk-sp-status-pill.active {
+      background: #2563eb;
+      color: #ffffff;
+    }
+
+    .yk-sp-status-pill.ok {
+      background: #ecfdf5;
+      color: #059669;
+      border: 1px solid #a7f3d0;
+    }
+
+    .yk-sp-status-pill.cooldown {
+      background: #fffbeb;
+      color: #b45309;
+      border: 1px solid #fde68a;
+    }
+
+    .yk-sp-status-pill.invalid {
+      background: #fef2f2;
+      color: #dc2626;
+      border: 1px solid #fecaca;
+    }
+
+    .yk-sp-status-pill.idle {
+      background: #f1f5f9;
+      color: #64748b;
+      border: 1px solid #e2e8f0;
+    }
+
+    .yk-sp-status-pill.disabled {
+      background: #e2e8f0;
+      color: #475569;
+      border: 1px solid #cbd5e1;
+    }
+
+    .yk-sp-use-btn {
+      height: 20px;
+      padding: 0 6px;
+      border: 1px solid #bfdbfe;
+      border-radius: 4px;
+      background: #ffffff;
+      color: #2563eb;
+      font-size: 10px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .yk-sp-use-btn:hover:not(:disabled) {
+      background: #2563eb;
+      color: #ffffff;
+    }
+
+    .yk-sp-use-btn:disabled {
+      opacity: 0.45;
+      border-color: #cbd5e1;
+      color: #64748b;
+      background: #f1f5f9;
+      cursor: not-allowed;
+    }
+
+    .yk-sp-solo-btn {
+      height: 20px;
+      padding: 0 5px;
+      border: 1px solid #fcd34d;
+      border-radius: 4px;
+      background: #fffbeb;
+      color: #92400e;
+      font-size: 9.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .yk-sp-solo-btn:hover:not(:disabled) {
+      background: #f59e0b;
+      border-color: #d97706;
+      color: #ffffff;
+    }
+
+    .yk-sp-row-icon-btn {
+      width: 21px;
+      height: 21px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: #64748b;
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .yk-sp-row-icon-btn:hover {
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+
+    .yk-sp-row-icon-btn.delete:hover {
+      background: #fef2f2;
+      color: #dc2626;
+    }
+
+    .yk-sp-last-error {
+      margin-left: 40px;
+      padding: 2px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      line-height: 1.25;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: #dc2626;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+    }
+
+    .yk-sp-last-error.warn {
+      color: #b45309;
+      background: #fffbeb;
+      border-color: #fde68a;
+    }
+
+    /* Add / Edit Provider Form */
+    .yk-sp-form {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 9px;
+      border-radius: 8px;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+    }
+
+    .yk-sp-form-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 5px;
+      border-bottom: 1px solid #e2e8f0;
+    }
+
+    .yk-sp-form-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: #0f172a;
+    }
+
+    .yk-sp-form-row-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+
+    .yk-sp-form-row-2.align-end {
+      align-items: end;
+    }
+
+    .yk-sp-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+
+    .yk-sp-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .yk-sp-key-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .yk-sp-key-hint {
+      font-size: 9.5px;
+      color: #64748b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .yk-sp-key-link {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #2563eb;
+      text-decoration: none;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-key-link:hover {
+      text-decoration: underline;
+    }
+
+    .yk-sp-input-action {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .yk-sp-input-action input,
+    .yk-sp-input-action select {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .yk-sp-collapsed-url {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 7px;
+      border-radius: 5px;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+    }
+
+    .yk-sp-mono-truncate {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 10px;
+      color: #64748b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .yk-sp-mono-hint {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 9.5px;
+      color: #2563eb;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 240px;
+    }
+
+    .yk-sp-checkbox-box {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 29px;
+      padding: 0 7px;
+      border-radius: 6px;
+      border: 1px solid #e2e8f0;
+      background: #ffffff;
+      font-size: 11px;
+      font-weight: 600;
+      color: #0f172a;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    .yk-sp-hint {
+      margin: 0;
+      font-size: 10.5px;
+      color: #64748b;
+    }
+
+    .yk-sp-hint.error {
+      color: #dc2626;
+      font-weight: 600;
+    }
+
+    .yk-sp-hint.success {
+      color: #059669;
+      font-weight: 600;
+    }
+
+    .yk-sp-form-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
+      padding-top: 2px;
+    }
+
+    /* Auto-Run Tab */
+    .yk-sp-autorun-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .yk-sp-autorun-toggle-btn {
+      height: 29px;
+      padding: 0 11px;
+      border: 1px solid #059669;
+      border-radius: 7px;
+      background: #059669;
+      color: #ffffff;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-autorun-toggle-btn:hover:not(:disabled) {
+      background: #047857;
+    }
+
+    .yk-sp-autorun-toggle-btn.is-running {
+      background: #dc2626;
+      border-color: #dc2626;
+    }
+
+    .yk-sp-autorun-toggle-btn.is-running:hover:not(:disabled) {
+      background: #b91c1c;
+    }
+
+    .yk-sp-autorun-badge {
+      flex: 1;
+      min-width: 0;
+      height: 29px;
+      padding: 0 8px;
+      border-radius: 7px;
+      border: 1px solid #e2e8f0;
+      background: #f8fafc;
+      color: #64748b;
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      display: inline-flex;
+      align-items: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .yk-sp-autorun-badge.running {
+      background: #ecfdf5;
+      border-color: #a7f3d0;
+      color: #059669;
+    }
+
+    .yk-sp-autorun-badge.waiting {
+      background: #fffbeb;
+      border-color: #fde68a;
+      color: #b45309;
+    }
+
+    .yk-sp-autorun-badge.finished {
+      background: #eff6ff;
+      border-color: #bfdbfe;
+      color: #2563eb;
+    }
+
+    .yk-sp-autorun-badge.stopped {
+      background: #fef2f2;
+      border-color: #fecaca;
+      color: #dc2626;
+    }
+
+    .yk-sp-autorun-badge.api-retry-wait {
+      background: #fff7ed;
+      border-color: #fdba74;
+      color: #c2410c;
+      font-weight: 700;
+    }
+
+    .yk-sp-autorun-badge.finished-with-errors {
+      background: #fef2f2;
+      border-color: #fecaca;
+      color: #dc2626;
+      font-weight: 700;
+    }
+
+    .yk-sp-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      align-items: start;
+    }
+
+    .yk-sp-compact-field {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .yk-sp-field-micro-hint {
+      font-size: 9px;
+      color: #64748b;
+      line-height: 1.2;
+    }
+
+    .yk-sp-schedule-hint {
+      margin: -1px 0 0;
+      font-size: 10px;
+      color: #64748b;
+      font-variant-numeric: tabular-nums;
+      word-break: break-word;
+      padding: 4px 6px;
+      border-radius: 5px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+    }
+
+    .yk-sp-checks {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .yk-sp-check-label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 500;
+      color: #0f172a;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .yk-sp-memory-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding-top: 6px;
+      border-top: 1px solid #e2e8f0;
+    }
+
+    .yk-sp-memory-text {
+      flex: 1;
+      min-width: 0;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #475569;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .yk-sp-confirm-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-confirm-label {
+      font-size: 10px;
+      font-weight: 700;
+      color: #dc2626;
+    }
+
+    /* Budget Tab */
+    .yk-sp-balance-inline {
+      font-size: 12px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: #0f172a;
+    }
+
+    .yk-sp-balance-inline.low {
+      color: #b45309;
+    }
+
+    .yk-sp-balance-inline.depleted {
+      color: #dc2626;
+    }
+
+    .yk-sp-progress-track {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: #e2e8f0;
+      overflow: hidden;
+    }
+
+    .yk-sp-progress-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: #2563eb;
+      transition: width 180ms ease, background-color 180ms ease;
+    }
+
+    .yk-sp-progress-fill.low {
+      background: #d97706;
+    }
+
+    .yk-sp-progress-fill.depleted {
+      background: #dc2626;
+    }
+
+    .yk-sp-stats-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+    }
+
+    .yk-sp-stat-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 7px;
+      border-radius: 6px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+    }
+
+    .yk-sp-stat-label {
+      font-size: 10px;
+      color: #64748b;
+    }
+
+    .yk-sp-stat-value {
+      font-size: 11px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: #0f172a;
+    }
+
+    .yk-sp-budget-inputs {
+      display: flex;
+      align-items: flex-end;
+      gap: 6px;
+    }
+
+    /* Logs Tab */
+    .yk-sp-logs-console {
+      max-height: 330px;
+      min-height: 160px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      border-radius: 7px;
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      padding: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.5px;
+      line-height: 1.38;
+      color: #e2e8f0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .yk-sp-logs-empty {
+      padding: 24px 8px;
+      text-align: center;
+      color: #64748b;
+      font-size: 10.5px;
+    }
+
+    .yk-sp-log-entry {
+      border-radius: 4px;
+      padding: 3px 6px;
+      border-left: 2px solid transparent;
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    .yk-sp-log-entry.has-details {
+      cursor: pointer;
+    }
+
+    .yk-sp-log-entry.has-details:hover {
+      background: rgba(255, 255, 255, 0.07);
+    }
+
+    .yk-sp-log-entry.level-info {
+      border-left-color: #60a5fa;
+      color: #cbd5e1;
+    }
+
+    .yk-sp-log-entry.level-success {
+      border-left-color: #34d399;
+      color: #6ee7b7;
+    }
+
+    .yk-sp-log-entry.level-warn {
+      border-left-color: #fbbf24;
+      color: #fcd34d;
+      background: rgba(251, 191, 36, 0.06);
+    }
+
+    .yk-sp-log-entry.level-error {
+      border-left-color: #f87171;
+      color: #fca5a5;
+      background: rgba(248, 113, 113, 0.07);
+    }
+
+    .yk-sp-log-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+    }
+
+    .yk-sp-log-time {
+      color: #64748b;
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .yk-sp-log-message {
+      flex: 1;
+      min-width: 0;
+      word-break: break-word;
+    }
+
+    .yk-sp-log-caret {
+      color: #94a3b8;
+      flex-shrink: 0;
+      font-size: 9px;
+      margin-top: 2px;
+    }
+
+    .yk-sp-log-details {
+      margin: 4px 0 0;
+      padding: 5px 6px;
+      border-radius: 4px;
+      background: #020617;
+      color: #94a3b8;
+      font-size: 10px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      border: 1px solid #1e293b;
+      font-family: inherit;
+    }
   `;
 
   // ---------------------------------------------------------------------------
@@ -1651,6 +3509,32 @@
 
   function showErrorToast(message, showLogAction = true) {
     showToast(message || 'An unexpected error occurred.', 'error', { showLogAction });
+  }
+
+  function hideAlertBanner() {
+    if (!ui.alertBanner) return;
+    ui.alertBanner.classList.add('hidden');
+    ui.alertBanner.classList.remove('warning');
+  }
+
+  function showAlertBanner({ headline = '', reasonLine = '', diagnostics = '', variant = 'error' } = {}) {
+    if (!ui.alertBanner || !ui.alertHeadline || !ui.alertReason || !ui.alertDiag) return;
+
+    ui.alertHeadline.textContent = String(headline || 'ВНИМАНИЕ: ОШИБКА ВЫПОЛНЕНИЯ ЗАДАНИЯ').toUpperCase();
+    ui.alertReason.textContent = String(reasonLine || '').toUpperCase();
+    ui.alertReason.classList.toggle('hidden', !reasonLine);
+
+    const diagStr = String(diagnostics || '').trim();
+    ui.alertDiag.textContent = diagStr;
+    ui.alertDiag.classList.toggle('hidden', !diagStr);
+
+    ui.alertBanner.classList.remove('hidden', 'warning');
+    if (variant === 'warning') {
+      ui.alertBanner.classList.add('warning');
+    }
+    if (ui.alertStopBtn) {
+      ui.alertStopBtn.classList.toggle('hidden', !currentAutoRun.active);
+    }
   }
 
   function formatSwitchReason(reason) {
@@ -2211,6 +4095,2318 @@
   }
 
   // ---------------------------------------------------------------------------
+  // On-Page Settings Panel (Providers, Auto-Run, Budget, Logs)
+  // ---------------------------------------------------------------------------
+
+  function parseDecimalInput(raw) {
+    if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+    const cleaned = String(raw).trim().replace(/\s+/g, '').replace(',', '.');
+    if (!cleaned || !/^\d*(?:\.\d+)?$/.test(cleaned) || cleaned === '.') return null;
+    const num = Number(cleaned);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+  }
+
+  function maskApiKeyLocal(apiKey) {
+    const trimmed = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!trimmed) return '';
+    if (trimmed.length <= 6) return '***';
+    if (trimmed.length <= 8) return `${trimmed.slice(0, 2)}...${trimmed.slice(-2)}`;
+    const prefixLen = trimmed.startsWith('sk-') ? 3 : 4;
+    return `${trimmed.slice(0, prefixLen)}...${trimmed.slice(-3)}`;
+  }
+
+  function formatUsdFixed(value, decimals = 2) {
+    const num = Number.isFinite(Number(value)) ? Number(value) : 0;
+    const sign = num < 0 ? '-' : '';
+    return `${sign}$${Math.abs(num).toFixed(decimals)}`;
+  }
+
+  function formatPriceInputLocal(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < 0) return '0';
+    return String(num);
+  }
+
+  function normalizeFetchedModelsMap(raw) {
+    if (!raw) return {};
+    if (Array.isArray(raw)) {
+      const clean = raw.filter((item) => typeof item === 'string' && item.trim()).map((s) => s.trim());
+      return clean.length > 0 ? { gemini: clean } : {};
+    }
+    if (typeof raw === 'object') {
+      const out = {};
+      for (const [key, list] of Object.entries(raw)) {
+        if (Array.isArray(list)) {
+          out[key] = Array.from(
+            new Set(list.filter((item) => typeof item === 'string' && item.trim()).map((s) => s.trim()))
+          );
+        }
+      }
+      return out;
+    }
+    return {};
+  }
+
+  function normalizeSolvedMemoryMapLocal(raw) {
+    const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const out = {};
+    for (const [testKey, entry] of Object.entries(src)) {
+      if (!testKey || !entry || typeof entry !== 'object') continue;
+      out[testKey] = {
+        solved: entry.solved && typeof entry.solved === 'object' && !Array.isArray(entry.solved) ? entry.solved : {},
+        failed: entry.failed && typeof entry.failed === 'object' && !Array.isArray(entry.failed) ? entry.failed : {},
+        updatedAt: Number(entry.updatedAt) || 0,
+      };
+    }
+    return out;
+  }
+
+  function getProfileStatusInfo(profile, isActive, now = Date.now()) {
+    if (profile.enabled === false) {
+      return { key: 'disabled', label: 'DISABLED' };
+    }
+    if (profile.status === 'invalid') {
+      return { key: 'invalid', label: 'INVALID' };
+    }
+    if (profile.status === 'cooldown' && Number(profile.cooldownUntil) > now) {
+      const secs = Math.max(1, Math.ceil((Number(profile.cooldownUntil) - now) / 1000));
+      return { key: 'cooldown', label: `429 ${secs}s`, secs };
+    }
+    if (isActive) {
+      return { key: 'active', label: 'ACTIVE' };
+    }
+    if (profile.status === 'ok') {
+      return { key: 'ok', label: 'OK' };
+    }
+    return { key: 'idle', label: 'IDLE' };
+  }
+
+  function showSettingsStatus(message, tone = 'success', durationMs = 2200) {
+    if (!ui.settingsStatusMsg) return;
+    ui.settingsStatusMsg.textContent = String(message || '');
+    ui.settingsStatusMsg.classList.remove('warn', 'error', 'visible');
+    if (tone === 'warn' || tone === 'error') {
+      ui.settingsStatusMsg.classList.add(tone);
+    }
+    ui.settingsStatusMsg.classList.add('visible');
+    if (settingsStatusTimer) {
+      clearTimeout(settingsStatusTimer);
+    }
+    settingsStatusTimer = setTimeout(() => {
+      if (ui.settingsStatusMsg) {
+        ui.settingsStatusMsg.classList.remove('visible');
+      }
+      settingsStatusTimer = null;
+    }, durationMs);
+  }
+
+  function setSettingsHint(el, message = '', tone = '') {
+    if (!el) return;
+    el.classList.remove('yk-sp-hidden', 'error', 'success');
+    if (!message) {
+      el.textContent = '';
+      el.classList.add('yk-sp-hidden');
+      return;
+    }
+    el.textContent = String(message);
+    if (tone === 'error' || tone === 'success') {
+      el.classList.add(tone);
+    }
+  }
+
+  function getOrderedProviderKeys() {
+    const keys = [];
+    for (const k of PROVIDER_ORDER) {
+      if (Object.prototype.hasOwnProperty.call(providerPresets, k)) {
+        keys.push(k);
+      }
+    }
+    for (const k of Object.keys(providerPresets)) {
+      if (!keys.includes(k)) keys.push(k);
+    }
+    return keys;
+  }
+
+  function getPreset(providerType) {
+    if (providerPresets && Object.prototype.hasOwnProperty.call(providerPresets, providerType)) {
+      return providerPresets[providerType];
+    }
+    if (providerPresets && Object.prototype.hasOwnProperty.call(providerPresets, 'custom')) {
+      return providerPresets.custom;
+    }
+    return {
+      name: 'Custom',
+      baseUrl: '',
+      defaultModel: '',
+      presetModels: [],
+      supportsReasoning: false,
+      supportsVisionDefault: true,
+      apiKeyUrl: '',
+      apiKeyHint: '',
+    };
+  }
+
+  async function ensureProviderPresetsLoaded() {
+    if (presetsLoaded) return true;
+    if (presetsLoadingPromise) return presetsLoadingPromise;
+
+    presetsLoadingPromise = (async () => {
+      try {
+        const res = await sendRuntimeMessage({ type: 'GET_PROVIDER_PRESETS' });
+        if (res && res.ok && res.presets && typeof res.presets === 'object') {
+          providerPresets = res.presets;
+          presetsLoaded = true;
+          if (typeof res.fetchedModelsStorageKey === 'string' && res.fetchedModelsStorageKey.trim()) {
+            const nextKey = res.fetchedModelsStorageKey.trim();
+            if (nextKey !== fetchedModelsStorageKey) {
+              fetchedModelsStorageKey = nextKey;
+              try {
+                if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+                  const stored = await chrome.storage.local.get([fetchedModelsStorageKey]);
+                  fetchedModelsByProvider = normalizeFetchedModelsMap(stored ? stored[fetchedModelsStorageKey] : null);
+                }
+              } catch {
+                // Ignore storage error
+              }
+            }
+          }
+          populateSettingsProviderTypeDropdown();
+          return true;
+        }
+      } catch {
+        // Ignore and allow retry later
+      } finally {
+        presetsLoadingPromise = null;
+      }
+      return false;
+    })();
+
+    return presetsLoadingPromise;
+  }
+
+  function isSettingsFocusedElement(el) {
+    return Boolean(el && ui.shadow && ui.shadow.activeElement === el);
+  }
+
+  function clampSettingsPanelPosition() {
+    if (!ui.settingsPanel || !settingsDraggedPosition) return;
+    const rect = ui.settingsPanel.getBoundingClientRect();
+    const width = rect.width || 440;
+    const height = rect.height || 300;
+    const maxLeft = Math.max(8, window.innerWidth - width - 8);
+    const maxTop = Math.max(8, window.innerHeight - height - 8);
+    const left = Math.min(maxLeft, Math.max(8, settingsDraggedPosition.left));
+    const top = Math.min(maxTop, Math.max(8, settingsDraggedPosition.top));
+    settingsDraggedPosition = { left, top };
+    ui.settingsPanel.style.right = 'auto';
+    ui.settingsPanel.style.bottom = 'auto';
+    ui.settingsPanel.style.left = `${left}px`;
+    ui.settingsPanel.style.top = `${top}px`;
+  }
+
+  function stopSettingsTicker() {
+    if (settingsTickerTimer) {
+      clearInterval(settingsTickerTimer);
+      settingsTickerTimer = null;
+    }
+  }
+
+  function hasSettingsActiveCountdown(now = Date.now()) {
+    if (currentAutoRun.nextActionAt > now) return true;
+    const profiles = Array.isArray(currentProfilesStore.profiles) ? currentProfilesStore.profiles : [];
+    return profiles.some((p) => p && p.status === 'cooldown' && Number(p.cooldownUntil) > now);
+  }
+
+  function updateSettingsTicker() {
+    if (!isSettingsOpen) {
+      stopSettingsTicker();
+      return;
+    }
+    const needsTick = hasSettingsActiveCountdown(Date.now());
+    if (needsTick && !settingsTickerTimer) {
+      settingsTickerTimer = setInterval(() => {
+        if (!isSettingsOpen) {
+          stopSettingsTicker();
+          return;
+        }
+        const now = Date.now();
+        let anyCooldownChanged = false;
+        const profiles = Array.isArray(currentProfilesStore.profiles) ? currentProfilesStore.profiles : [];
+        for (const p of profiles) {
+          if (p && p.status === 'cooldown' && Number(p.cooldownUntil) <= now) {
+            p.status = 'idle';
+            p.cooldownUntil = 0;
+            anyCooldownChanged = true;
+          }
+        }
+        if (activeSettingsTab === 'autorun') {
+          renderSettingsAutoRunStatusOnly(now);
+        }
+        if (activeSettingsTab === 'providers' || anyCooldownChanged) {
+          renderSettingsHeaderActive(now);
+          renderSettingsActiveStrip(now);
+          renderSettingsProvidersList(now);
+        }
+        if (!hasSettingsActiveCountdown(now)) {
+          stopSettingsTicker();
+        }
+      }, 500);
+    } else if (!needsTick && settingsTickerTimer) {
+      stopSettingsTicker();
+    }
+  }
+
+  function setSettingsOpen(open) {
+    isSettingsOpen = Boolean(open);
+    if (!ui.settingsPanel) return;
+
+    ui.settingsPanel.classList.toggle('hidden', !isSettingsOpen);
+    if (ui.settingsToggleBtn) {
+      ui.settingsToggleBtn.classList.toggle('active', isSettingsOpen);
+      ui.settingsToggleBtn.setAttribute('aria-expanded', String(isSettingsOpen));
+    }
+
+    if (isSettingsOpen) {
+      setSettingsTab(activeSettingsTab, false);
+      syncSettingsPanelAll(true);
+      clampSettingsPanelPosition();
+      updateSettingsTicker();
+      void ensureProviderPresetsLoaded().then((ok) => {
+        if (ok && isSettingsOpen && ui.spProviderForm && !ui.spProviderForm.classList.contains('yk-sp-hidden')) {
+          const curType = ui.spFormProviderType ? ui.spFormProviderType.value : 'gemini';
+          updateSettingsApiKeyLink(curType);
+          updateSettingsReasoningAvailability(curType);
+          renderSettingsFormModelOptions(curType, {
+            preferredValue: ui.spFormModelSelect ? ui.spFormModelSelect.value : '',
+          });
+        }
+      });
+    } else {
+      stopSettingsTicker();
+      settingsConfirmResetSolved = false;
+      syncResetSolvedConfirmUI();
+    }
+  }
+
+  function setSettingsTab(tab, persist = true) {
+    const nextTab = VALID_SETTINGS_TABS.has(tab) ? tab : 'providers';
+    activeSettingsTab = nextTab;
+
+    if (ui.settingsTabBtns) {
+      for (const [key, btn] of Object.entries(ui.settingsTabBtns)) {
+        const isActive = key === nextTab;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', String(isActive));
+      }
+    }
+    if (ui.settingsTabPanes) {
+      for (const [key, pane] of Object.entries(ui.settingsTabPanes)) {
+        pane.classList.toggle('yk-sp-hidden', key !== nextTab);
+      }
+    }
+
+    if (persist) {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+          chrome.storage.local.set({ [SETTINGS_UI_STATE_STORAGE_KEY]: { activeTab: nextTab } }).catch(() => {});
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
+    if (isSettingsOpen) {
+      if (nextTab === 'providers') {
+        renderSettingsActiveStrip();
+        renderSettingsProvidersList();
+      } else if (nextTab === 'autorun') {
+        renderSettingsAutoRunInputs(true);
+        renderSettingsAutoRunControls();
+        renderSettingsSolvedMemorySummary();
+      } else if (nextTab === 'budget') {
+        renderSettingsBudget(true);
+      } else if (nextTab === 'logs') {
+        renderSettingsLogs();
+      }
+      updateSettingsTicker();
+    }
+  }
+
+  function syncSettingsPanelAll(forceInputs = false) {
+    renderSettingsHeaderActive();
+    renderSettingsActiveStrip();
+    renderSettingsProvidersList();
+    renderSettingsAutoRunInputs(forceInputs);
+    renderSettingsAutoRunControls();
+    renderSettingsSolvedMemorySummary();
+    renderSettingsBudget(forceInputs);
+    renderSettingsLogs();
+  }
+
+  // ---- Providers Tab Rendering & Logic ----
+
+  function renderSettingsHeaderActive(now = Date.now()) {
+    if (!ui.settingsHeaderDot || !ui.settingsHeaderActive) return;
+    const isLocked = currentProfilesStore.disableAutoSwitch === true;
+    const active = getActiveProfile(currentProfilesStore);
+    ui.settingsHeaderDot.className = 'yk-sp-dot';
+    if (!active) {
+      ui.settingsHeaderActive.textContent = '⚠ No Active API';
+      ui.settingsHeaderActive.title =
+        currentProfilesStore.profiles.length === 0
+          ? 'No provider configured'
+          : 'All providers are disabled';
+      ui.settingsHeaderDot.classList.add('invalid');
+      return;
+    }
+    const statusInfo = getProfileStatusInfo(active, true, now);
+    ui.settingsHeaderDot.classList.add(statusInfo.key);
+    const label = `${isLocked ? '🔒 ' : ''}${active.name || 'Provider'} • ${active.model || '—'}`;
+    ui.settingsHeaderActive.textContent = `${isLocked ? '🔒 ' : ''}${active.name || 'Provider'}`;
+    ui.settingsHeaderActive.title = isLocked ? `${label} [LOCKED: no auto-switch]` : label;
+  }
+
+  function renderSettingsActiveStrip(now = Date.now()) {
+    if (!ui.spActiveDot || !ui.spActiveLabel || !ui.spNextProviderBtn) return;
+    const profiles = Array.isArray(currentProfilesStore.profiles) ? currentProfilesStore.profiles : [];
+    const isLocked = currentProfilesStore.disableAutoSwitch === true;
+    const active = getActiveProfile(currentProfilesStore);
+    ui.spActiveDot.className = 'yk-sp-dot';
+
+    if (ui.spLockAutoSwitchCb) {
+      ui.spLockAutoSwitchCb.checked = isLocked;
+    }
+    if (ui.spLockAutoSwitchPill) {
+      ui.spLockAutoSwitchPill.classList.toggle('is-locked', isLocked);
+    }
+    if (ui.spEnableAllBtn) {
+      const anyDisabled = profiles.some((p) => p && p.enabled === false);
+      ui.spEnableAllBtn.disabled = !anyDisabled;
+    }
+
+    if (!active) {
+      ui.spActiveLabel.textContent =
+        profiles.length === 0 ? 'None configured' : '⚠ No Active API (all disabled)';
+      ui.spActiveLabel.title =
+        profiles.length === 0
+          ? 'Add a provider profile below to start'
+          : 'Enable at least one provider below';
+      ui.spActiveDot.classList.add(profiles.length === 0 ? 'idle' : 'invalid');
+      ui.spNextProviderBtn.disabled = true;
+      return;
+    }
+
+    const label = `${isLocked ? '🔒 ' : ''}${active.name || 'Provider'} • ${active.model || '—'}`;
+    ui.spActiveLabel.textContent = label;
+    ui.spActiveLabel.title = `${label}${active.apiKey ? ` (${maskApiKeyLocal(active.apiKey)})` : ' (No API key)'}${isLocked ? ' [LOCKED: no auto-switch]' : ''}`;
+
+    const statusInfo = getProfileStatusInfo(active, true, now);
+    ui.spActiveDot.classList.add(statusInfo.key);
+
+    const enabledCount = profiles.filter((p) => p && p.enabled !== false).length;
+    ui.spNextProviderBtn.disabled = enabledCount <= 1;
+  }
+
+  function renderSettingsProvidersList(now = Date.now()) {
+    if (!ui.spProvidersList || !ui.spProvidersEmptyState || !ui.spProvidersCountBadge) return;
+    const profiles = Array.isArray(currentProfilesStore.profiles) ? currentProfilesStore.profiles : [];
+    const activeProfileId = currentProfilesStore.activeProfileId || '';
+    const readyCount = profiles.filter(
+      (p) => p && p.enabled !== false && p.apiKey && String(p.apiKey).trim()
+    ).length;
+    ui.spProvidersCountBadge.textContent = profiles.length > 0 ? `${readyCount}/${profiles.length}` : '0';
+
+    ui.spProvidersList.textContent = '';
+
+    if (profiles.length === 0) {
+      ui.spProvidersEmptyState.classList.remove('yk-sp-hidden');
+      return;
+    }
+    ui.spProvidersEmptyState.classList.add('yk-sp-hidden');
+
+    profiles.forEach((profile, index) => {
+      if (!profile) return;
+      const isEnabled = profile.enabled !== false;
+      const isActive = isEnabled && profile.id === activeProfileId;
+      const statusInfo = getProfileStatusInfo(profile, isActive, now);
+
+      const row = document.createElement('div');
+      row.className = 'yk-sp-provider-row';
+      row.setAttribute('role', 'listitem');
+      if (isActive) row.classList.add('is-active');
+      if (!isEnabled) row.classList.add('is-disabled');
+
+      const main = document.createElement('div');
+      main.className = 'yk-sp-provider-main';
+
+      // ON/OFF toggle switch
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = `yk-sp-switch ${isEnabled ? 'is-on' : 'is-off'}`;
+      toggleBtn.setAttribute('role', 'switch');
+      toggleBtn.setAttribute('aria-checked', String(isEnabled));
+      toggleBtn.setAttribute('aria-label', `${isEnabled ? 'Disable' : 'Enable'} ${profile.name || 'provider'}`);
+      toggleBtn.title = isEnabled
+        ? 'ON — click to hard-disable (never used automatically)'
+        : 'OFF — disabled (click to enable)';
+      toggleBtn.addEventListener('click', async () => {
+        const nextEnabled = !isEnabled;
+        toggleBtn.disabled = true;
+        try {
+          const res = await sendRuntimeMessage({
+            type: 'SET_PROFILE_ENABLED',
+            profileId: profile.id,
+            enabled: nextEnabled,
+          });
+          if (res && res.ok) {
+            showSettingsStatus(
+              nextEnabled ? `${profile.name} ON` : `${profile.name} OFF (hard-disabled)`
+            );
+          } else {
+            showSettingsStatus(res?.error || 'Update failed', 'error');
+          }
+        } catch (err) {
+          showSettingsStatus(err?.message || 'Update failed', 'error');
+        } finally {
+          toggleBtn.disabled = false;
+        }
+      });
+      main.appendChild(toggleBtn);
+
+      // Priority ▲ / ▼
+      const prioWrap = document.createElement('div');
+      prioWrap.className = 'yk-sp-prio-controls';
+
+      const upBtn = document.createElement('button');
+      upBtn.type = 'button';
+      upBtn.className = 'yk-sp-prio-btn';
+      upBtn.textContent = '▲';
+      upBtn.title = 'Move up (higher priority)';
+      upBtn.disabled = index === 0;
+      upBtn.addEventListener('click', () => moveSettingsProfile(profile.id, 'up'));
+
+      const downBtn = document.createElement('button');
+      downBtn.type = 'button';
+      downBtn.className = 'yk-sp-prio-btn';
+      downBtn.textContent = '▼';
+      downBtn.title = 'Move down (lower priority)';
+      downBtn.disabled = index === profiles.length - 1;
+      downBtn.addEventListener('click', () => moveSettingsProfile(profile.id, 'down'));
+
+      prioWrap.appendChild(upBtn);
+      prioWrap.appendChild(downBtn);
+      main.appendChild(prioWrap);
+
+      // Body
+      const body = document.createElement('div');
+      body.className = 'yk-sp-provider-body';
+
+      const lineTop = document.createElement('div');
+      lineTop.className = 'yk-sp-line-top';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'yk-sp-provider-name';
+      nameEl.textContent = profile.name || 'Provider';
+      nameEl.title = profile.name || 'Provider';
+      lineTop.appendChild(nameEl);
+
+      if (profile.supportsVision !== false) {
+        const visionEl = document.createElement('span');
+        visionEl.className = 'yk-sp-vision-icon';
+        visionEl.textContent = '👁';
+        visionEl.title = 'Supports Images / Vision';
+        lineTop.appendChild(visionEl);
+      }
+
+      const keyEl = document.createElement('span');
+      const masked = maskApiKeyLocal(profile.apiKey);
+      keyEl.className = masked ? 'yk-sp-masked-key' : 'yk-sp-masked-key missing';
+      keyEl.textContent = masked || 'No key';
+      lineTop.appendChild(keyEl);
+
+      const lineBottom = document.createElement('div');
+      lineBottom.className = 'yk-sp-line-bottom';
+
+      const modelBadge = document.createElement('span');
+      modelBadge.className = 'yk-sp-model-badge';
+      modelBadge.textContent = profile.model || '—';
+      modelBadge.title = profile.model || '';
+      lineBottom.appendChild(modelBadge);
+
+      if (profile.reasoningLevel && profile.reasoningLevel !== 'default') {
+        const rBadge = document.createElement('span');
+        rBadge.className = 'yk-sp-reasoning-badge';
+        rBadge.textContent = String(profile.reasoningLevel);
+        rBadge.title = `Reasoning level: ${profile.reasoningLevel}`;
+        lineBottom.appendChild(rBadge);
+      }
+
+      body.appendChild(lineTop);
+      body.appendChild(lineBottom);
+      main.appendChild(body);
+
+      // Right actions
+      const actions = document.createElement('div');
+      actions.className = 'yk-sp-provider-actions';
+
+      const statusPill = document.createElement('span');
+      statusPill.className = `yk-sp-status-pill ${statusInfo.key}`;
+      statusPill.textContent = statusInfo.label;
+      actions.appendChild(statusPill);
+
+      if (!isActive) {
+        const useBtn = document.createElement('button');
+        useBtn.type = 'button';
+        useBtn.className = 'yk-sp-use-btn';
+        useBtn.textContent = 'Use';
+        useBtn.disabled = !isEnabled;
+        useBtn.title = isEnabled
+          ? `Force-switch to ${profile.name}`
+          : 'Disabled — turn ON first to use';
+        useBtn.addEventListener('click', async () => {
+          if (!isEnabled) return;
+          try {
+            const res = await sendRuntimeMessage({
+              type: 'SET_ACTIVE_PROFILE',
+              profileId: profile.id,
+            });
+            if (res && res.ok) {
+              showSettingsStatus(`Active: ${profile.name}`);
+            } else {
+              showSettingsStatus(res?.error || 'Switch failed', 'error');
+            }
+          } catch (err) {
+            showSettingsStatus(err?.message || 'Switch failed', 'error');
+          }
+        });
+        actions.appendChild(useBtn);
+      }
+
+      const soloBtn = document.createElement('button');
+      soloBtn.type = 'button';
+      soloBtn.className = 'yk-sp-solo-btn';
+      soloBtn.textContent = 'Solo';
+      soloBtn.title = 'Disable all other APIs and test only this one';
+      soloBtn.addEventListener('click', async () => {
+        soloBtn.disabled = true;
+        try {
+          const res = await sendRuntimeMessage({
+            type: 'SOLO_PROFILE',
+            profileId: profile.id,
+          });
+          if (res && res.ok) {
+            showSettingsStatus(`Solo: only ${profile.name} ON`);
+          } else {
+            showSettingsStatus(res?.error || 'Solo failed', 'error');
+          }
+        } catch (err) {
+          showSettingsStatus(err?.message || 'Solo failed', 'error');
+        } finally {
+          soloBtn.disabled = false;
+        }
+      });
+      actions.appendChild(soloBtn);
+
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'yk-sp-row-icon-btn';
+      editBtn.textContent = 'Edit';
+      editBtn.style.width = 'auto';
+      editBtn.style.padding = '0 5px';
+      editBtn.style.fontSize = '10px';
+      editBtn.style.fontWeight = '600';
+      editBtn.title = `Edit ${profile.name}`;
+      editBtn.addEventListener('click', () => openSettingsProviderForm(profile));
+      actions.appendChild(editBtn);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'yk-sp-row-icon-btn delete';
+      delBtn.textContent = '×';
+      delBtn.title = `Delete ${profile.name}`;
+      delBtn.setAttribute('aria-label', `Delete ${profile.name}`);
+      delBtn.addEventListener('click', () => deleteSettingsProfile(profile));
+      actions.appendChild(delBtn);
+
+      main.appendChild(actions);
+      row.appendChild(main);
+
+      if (profile.lastError && String(profile.lastError).trim()) {
+        const errLine = document.createElement('div');
+        errLine.className = 'yk-sp-last-error';
+        if (statusInfo.key === 'cooldown') errLine.classList.add('warn');
+        const errText = String(profile.lastError).trim();
+        errLine.textContent = errText;
+        errLine.title = errText;
+        row.appendChild(errLine);
+      }
+
+      ui.spProvidersList.appendChild(row);
+    });
+  }
+
+  async function moveSettingsProfile(profileId, direction) {
+    try {
+      const res = await sendRuntimeMessage({
+        type: 'MOVE_PROFILE',
+        profileId,
+        direction,
+      });
+      if (res && res.ok) {
+        showSettingsStatus('Priority updated');
+      } else {
+        showSettingsStatus(res?.error || 'Move failed', 'error');
+      }
+    } catch (err) {
+      showSettingsStatus(err?.message || 'Move failed', 'error');
+    }
+  }
+
+  async function deleteSettingsProfile(profile) {
+    try {
+      const res = await sendRuntimeMessage({
+        type: 'DELETE_PROFILE',
+        profileId: profile.id,
+      });
+      if (res && res.ok) {
+        showSettingsStatus(`Deleted ${profile.name || 'provider'}`);
+      } else {
+        showSettingsStatus(res?.error || 'Delete failed', 'error');
+      }
+    } catch (err) {
+      showSettingsStatus(err?.message || 'Delete failed', 'error');
+    }
+  }
+
+  function populateSettingsProviderTypeDropdown() {
+    if (!ui.spFormProviderType) return;
+    const prev = ui.spFormProviderType.value;
+    ui.spFormProviderType.textContent = '';
+    const keys = getOrderedProviderKeys();
+    if (keys.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = 'gemini';
+      opt.textContent = 'Google Gemini';
+      ui.spFormProviderType.appendChild(opt);
+      return;
+    }
+    for (const key of keys) {
+      const preset = getPreset(key);
+      const opt = document.createElement('option');
+      opt.value = key;
+      opt.textContent = preset.name || key;
+      ui.spFormProviderType.appendChild(opt);
+    }
+    if (prev && keys.includes(prev)) {
+      ui.spFormProviderType.value = prev;
+    }
+  }
+
+  function getCombinedSettingsModels(providerType) {
+    const preset = getPreset(providerType);
+    const presetModels = Array.isArray(preset.presetModels) ? preset.presetModels : [];
+    const fetched = Array.isArray(fetchedModelsByProvider[providerType])
+      ? fetchedModelsByProvider[providerType]
+      : [];
+    const merged = [];
+    const seen = new Set();
+    for (const m of [...presetModels, ...fetched]) {
+      const clean = typeof m === 'string' ? m.trim() : '';
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        merged.push(clean);
+      }
+    }
+    return merged;
+  }
+
+  function getEffectiveSettingsFormModelId() {
+    const customTyped = ui.spFormCustomModelInput ? ui.spFormCustomModelInput.value.trim() : '';
+    const dropdownVal = ui.spFormModelSelect ? ui.spFormModelSelect.value.trim() : '';
+    return customTyped || dropdownVal;
+  }
+
+  function updateSettingsSelectedModelPreview() {
+    if (!ui.spFormSelectedModelPreview) return;
+    const modelId = getEffectiveSettingsFormModelId();
+    ui.spFormSelectedModelPreview.textContent = modelId ? `Using: ${modelId}` : '';
+  }
+
+  function renderSettingsFormModelOptions(providerType, { filter = '', preferredValue = '' } = {}) {
+    if (!ui.spFormModelSelect) return;
+    const allModels = getCombinedSettingsModels(providerType);
+    const query = String(filter || '').trim().toLowerCase();
+    const filtered = query ? allModels.filter((id) => id.toLowerCase().includes(query)) : allModels;
+
+    const previous = preferredValue || ui.spFormModelSelect.value;
+    ui.spFormModelSelect.textContent = '';
+
+    if (filtered.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = allModels.length === 0 ? '— Enter custom model ID below —' : '— No matching models —';
+      ui.spFormModelSelect.appendChild(opt);
+    } else {
+      for (const modelId of filtered) {
+        const opt = document.createElement('option');
+        opt.value = modelId;
+        opt.textContent = modelId;
+        ui.spFormModelSelect.appendChild(opt);
+      }
+    }
+
+    if (previous && filtered.includes(previous)) {
+      ui.spFormModelSelect.value = previous;
+    } else if (filtered.length > 0) {
+      ui.spFormModelSelect.value = filtered[0];
+    }
+
+    updateSettingsSelectedModelPreview();
+  }
+
+  function requiresEditableBaseUrl(providerType) {
+    return providerType === 'custom' || providerType === 'anthropic';
+  }
+
+  function updateSettingsBaseUrlVisibility(providerType) {
+    if (!ui.spFormBaseUrlInputWrap || !ui.spFormBaseUrlCollapsedHint || !ui.spToggleBaseUrlBtn || !ui.spFormBaseUrlPreview) return;
+    const alwaysShow = requiresEditableBaseUrl(providerType);
+    const showInput = alwaysShow || settingsFormBaseUrlExpanded;
+    ui.spFormBaseUrlInputWrap.classList.toggle('yk-sp-hidden', !showInput);
+    ui.spFormBaseUrlCollapsedHint.classList.toggle('yk-sp-hidden', showInput);
+    ui.spToggleBaseUrlBtn.classList.toggle('yk-sp-hidden', alwaysShow || !settingsFormBaseUrlExpanded);
+    const preset = getPreset(providerType);
+    ui.spFormBaseUrlPreview.textContent = (ui.spFormBaseUrl && ui.spFormBaseUrl.value.trim()) || preset.baseUrl || '';
+  }
+
+  function updateSettingsReasoningAvailability(providerType) {
+    if (!ui.spFormReasoningLevel) return;
+    const preset = getPreset(providerType);
+    const supported = Boolean(preset.supportsReasoning);
+    ui.spFormReasoningLevel.disabled = !supported;
+    if (!supported) {
+      ui.spFormReasoningLevel.value = 'default';
+      ui.spFormReasoningLevel.title = `${preset.name || providerType} does not use reasoning effort parameters.`;
+    } else {
+      ui.spFormReasoningLevel.title = 'Optional reasoning/thinking effort level.';
+    }
+  }
+
+  function updateSettingsApiKeyLink(providerType) {
+    const preset = getPreset(providerType);
+    const url = typeof preset.apiKeyUrl === 'string' ? preset.apiKeyUrl.trim() : '';
+    const hint = typeof preset.apiKeyHint === 'string' ? preset.apiKeyHint.trim() : '';
+
+    if (ui.spProviderKeyHint) {
+      ui.spProviderKeyHint.textContent = hint;
+      ui.spProviderKeyHint.classList.toggle('yk-sp-hidden', !hint);
+    }
+    if (ui.spProviderKeyLink) {
+      if (url && /^https?:\/\//i.test(url)) {
+        ui.spProviderKeyLink.href = url;
+        ui.spProviderKeyLink.title = `Open ${preset.name || providerType} API keys page`;
+        ui.spProviderKeyLink.classList.remove('yk-sp-hidden');
+      } else {
+        ui.spProviderKeyLink.removeAttribute('href');
+        ui.spProviderKeyLink.title = '';
+        ui.spProviderKeyLink.classList.add('yk-sp-hidden');
+      }
+    }
+  }
+
+  function applySettingsPresetToForm(providerType, { keepApiKey = true } = {}) {
+    const preset = getPreset(providerType);
+    if (ui.spFormProviderName) ui.spFormProviderName.value = preset.name || providerType;
+    if (ui.spFormBaseUrl) ui.spFormBaseUrl.value = preset.baseUrl || '';
+    if (ui.spFormSupportsVision) ui.spFormSupportsVision.checked = Boolean(preset.supportsVisionDefault);
+    if (ui.spFormCustomModelInput) ui.spFormCustomModelInput.value = '';
+    if (!keepApiKey && ui.spFormApiKey) ui.spFormApiKey.value = '';
+    settingsFormBaseUrlExpanded = true;
+    updateSettingsBaseUrlVisibility(providerType);
+    updateSettingsReasoningAvailability(providerType);
+    updateSettingsApiKeyLink(providerType);
+    if (preset.supportsReasoning && ui.spFormReasoningLevel) {
+      ui.spFormReasoningLevel.value = providerType === 'gemini' ? 'medium' : 'default';
+    }
+    renderSettingsFormModelOptions(providerType, { preferredValue: preset.defaultModel || '' });
+    setSettingsHint(ui.spFormFetchStatus, '');
+    setSettingsHint(ui.spFormErrorHint, '');
+  }
+
+  async function openSettingsProviderForm(profile = null) {
+    await ensureProviderPresetsLoaded();
+    populateSettingsProviderTypeDropdown();
+
+    editingProfileId = profile ? profile.id : null;
+    if (ui.spProviderFormTitle) {
+      ui.spProviderFormTitle.textContent = profile ? `Edit ${profile.name}` : 'Add Provider';
+    }
+    if (ui.spFormApiKey) ui.spFormApiKey.type = 'password';
+    if (ui.spToggleFormKeyBtn) {
+      ui.spToggleFormKeyBtn.textContent = 'Show';
+      ui.spToggleFormKeyBtn.setAttribute('aria-pressed', 'false');
+    }
+
+    if (profile) {
+      const providerType = Object.prototype.hasOwnProperty.call(providerPresets, profile.providerType)
+        ? profile.providerType
+        : Object.prototype.hasOwnProperty.call(providerPresets, 'custom')
+          ? 'custom'
+          : (getOrderedProviderKeys()[0] || 'gemini');
+      const preset = getPreset(providerType);
+
+      if (ui.spFormProviderType) ui.spFormProviderType.value = providerType;
+      if (ui.spFormProviderName) ui.spFormProviderName.value = profile.name || preset.name || '';
+      if (ui.spFormApiKey) ui.spFormApiKey.value = profile.apiKey || '';
+      if (ui.spFormBaseUrl) ui.spFormBaseUrl.value = profile.baseUrl || preset.baseUrl || '';
+      if (ui.spFormSupportsVision) ui.spFormSupportsVision.checked = profile.supportsVision !== false;
+      if (ui.spFormInputPrice) ui.spFormInputPrice.value = formatPriceInputLocal(profile.pricing?.input ?? 0);
+      if (ui.spFormOutputPrice) ui.spFormOutputPrice.value = formatPriceInputLocal(profile.pricing?.output ?? 0);
+
+      settingsFormBaseUrlExpanded = true;
+      updateSettingsBaseUrlVisibility(providerType);
+      updateSettingsReasoningAvailability(providerType);
+      updateSettingsApiKeyLink(providerType);
+      if (preset.supportsReasoning && ui.spFormReasoningLevel) {
+        ui.spFormReasoningLevel.value = profile.reasoningLevel || 'default';
+      }
+
+      const availableModels = getCombinedSettingsModels(providerType);
+      if (profile.model && availableModels.includes(profile.model)) {
+        if (ui.spFormCustomModelInput) ui.spFormCustomModelInput.value = '';
+        renderSettingsFormModelOptions(providerType, { preferredValue: profile.model });
+      } else {
+        if (ui.spFormCustomModelInput) ui.spFormCustomModelInput.value = profile.model || '';
+        renderSettingsFormModelOptions(providerType, { preferredValue: preset.defaultModel || '' });
+      }
+      setSettingsHint(ui.spFormFetchStatus, '');
+      setSettingsHint(ui.spFormErrorHint, '');
+    } else {
+      const defaultType = Object.prototype.hasOwnProperty.call(providerPresets, 'gemini')
+        ? 'gemini'
+        : (getOrderedProviderKeys()[0] || 'gemini');
+      if (ui.spFormProviderType) ui.spFormProviderType.value = defaultType;
+      if (ui.spFormInputPrice) ui.spFormInputPrice.value = '0';
+      if (ui.spFormOutputPrice) ui.spFormOutputPrice.value = '0';
+      applySettingsPresetToForm(defaultType, { keepApiKey: false });
+    }
+
+    if (ui.spProvidersListView) ui.spProvidersListView.classList.add('yk-sp-hidden');
+    if (ui.spAddProviderBtn) ui.spAddProviderBtn.disabled = true;
+    if (ui.spProviderForm) ui.spProviderForm.classList.remove('yk-sp-hidden');
+    if (ui.spFormApiKey) ui.spFormApiKey.focus();
+  }
+
+  function closeSettingsProviderForm() {
+    editingProfileId = null;
+    if (ui.spProviderForm) ui.spProviderForm.classList.add('yk-sp-hidden');
+    if (ui.spProvidersListView) ui.spProvidersListView.classList.remove('yk-sp-hidden');
+    if (ui.spAddProviderBtn) ui.spAddProviderBtn.disabled = false;
+    setSettingsHint(ui.spFormFetchStatus, '');
+    setSettingsHint(ui.spFormErrorHint, '');
+  }
+
+  async function handleSettingsFetchModels() {
+    const providerType = ui.spFormProviderType ? ui.spFormProviderType.value : 'gemini';
+    const apiKey = ui.spFormApiKey ? ui.spFormApiKey.value.trim() : '';
+    const baseUrl = ui.spFormBaseUrl ? ui.spFormBaseUrl.value.trim() : '';
+
+    if (!apiKey) {
+      setSettingsHint(ui.spFormFetchStatus, 'Enter an API key first.', 'error');
+      return;
+    }
+
+    const btn = ui.spFormFetchModelsBtn;
+    const prevLabel = btn ? btn.textContent : 'Fetch Models';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Fetching…';
+    }
+    setSettingsHint(ui.spFormFetchStatus, 'Fetching models…');
+
+    try {
+      const res = await sendRuntimeMessage({
+        type: 'FETCH_PROVIDER_MODELS',
+        providerType,
+        apiKey,
+        baseUrl,
+      });
+
+      if (!res || !res.ok) {
+        setSettingsHint(ui.spFormFetchStatus, res?.error || 'Failed to fetch models.', 'error');
+        return;
+      }
+
+      const models = Array.isArray(res.models) ? res.models : [];
+      fetchedModelsByProvider = {
+        ...fetchedModelsByProvider,
+        [providerType]: models,
+      };
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        await chrome.storage.local.set({ [fetchedModelsStorageKey]: fetchedModelsByProvider });
+      }
+
+      const currentChoice =
+        (ui.spFormCustomModelInput ? ui.spFormCustomModelInput.value.trim() : '') ||
+        (ui.spFormModelSelect ? ui.spFormModelSelect.value : '');
+      renderSettingsFormModelOptions(providerType, { filter: '', preferredValue: currentChoice });
+      setSettingsHint(ui.spFormFetchStatus, `Loaded ${models.length} model(s).`, 'success');
+    } catch (err) {
+      setSettingsHint(ui.spFormFetchStatus, err?.message || 'Failed to fetch models.', 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+      }
+    }
+  }
+
+  async function handleSettingsSaveProviderForm(event) {
+    event.preventDefault();
+
+    const providerType = ui.spFormProviderType ? ui.spFormProviderType.value : 'gemini';
+    const preset = getPreset(providerType);
+    const name = (ui.spFormProviderName ? ui.spFormProviderName.value.trim() : '') || preset.name || providerType;
+    const apiKey = ui.spFormApiKey ? ui.spFormApiKey.value.trim() : '';
+    const baseUrl = (ui.spFormBaseUrl ? ui.spFormBaseUrl.value.trim() : '') || preset.baseUrl || '';
+    const model = getEffectiveSettingsFormModelId();
+    const supportsVision = ui.spFormSupportsVision ? ui.spFormSupportsVision.checked : true;
+    const reasoningLevel =
+      preset.supportsReasoning && ui.spFormReasoningLevel ? ui.spFormReasoningLevel.value : 'default';
+
+    const inputRaw = (ui.spFormInputPrice ? ui.spFormInputPrice.value.trim() : '') || '0';
+    const outputRaw = (ui.spFormOutputPrice ? ui.spFormOutputPrice.value.trim() : '') || '0';
+    const inputRate = parseDecimalInput(inputRaw);
+    const outputRate = parseDecimalInput(outputRaw);
+
+    if (!apiKey) {
+      setSettingsHint(ui.spFormErrorHint, 'Enter an API key.', 'error');
+      return;
+    }
+    if (requiresEditableBaseUrl(providerType) && (!baseUrl || !/^https?:\/\//i.test(baseUrl))) {
+      setSettingsHint(ui.spFormErrorHint, 'Enter a valid http(s) Base URL for custom provider.', 'error');
+      return;
+    }
+    if (!model) {
+      setSettingsHint(ui.spFormErrorHint, 'Select a model or enter a custom model ID.', 'error');
+      return;
+    }
+    if (inputRate === null || outputRate === null) {
+      setSettingsHint(ui.spFormErrorHint, 'Pricing must be valid non-negative numbers (. or ,).', 'error');
+      return;
+    }
+
+    setSettingsHint(ui.spFormErrorHint, '');
+    if (ui.spSaveProviderBtn) ui.spSaveProviderBtn.disabled = true;
+
+    try {
+      const payloadProfile = {
+        ...(editingProfileId ? { id: editingProfileId } : {}),
+        name,
+        providerType,
+        baseUrl,
+        apiKey,
+        model,
+        reasoningLevel,
+        supportsVision,
+        pricing: { input: inputRate, output: outputRate },
+      };
+      const res = await sendRuntimeMessage({
+        type: 'UPSERT_PROFILE',
+        profile: payloadProfile,
+      });
+      if (res && res.ok) {
+        showSettingsStatus(editingProfileId ? `Updated ${name}` : `Added ${name}`);
+        closeSettingsProviderForm();
+      } else {
+        setSettingsHint(ui.spFormErrorHint, res?.error || 'Failed to save provider.', 'error');
+      }
+    } catch (err) {
+      setSettingsHint(ui.spFormErrorHint, err?.message || 'Failed to save provider.', 'error');
+    } finally {
+      if (ui.spSaveProviderBtn) ui.spSaveProviderBtn.disabled = false;
+    }
+  }
+
+  // ---- Auto-Run Tab Rendering & Logic ----
+
+  function formatRetrySchedulePreview(settings) {
+    const rounds = Math.min(15, Math.max(1, Math.floor(settings.maxApiRetryRounds || 7)));
+    const base = Math.min(300, Math.max(5, Math.round(settings.baseRetryDelaySec || 30)));
+    const maxDelay = Math.max(base, Math.min(1800, Math.max(30, Math.round(settings.maxRetryDelaySec || 420))));
+    const mult = Number.isFinite(settings.retryBackoffMultiplier)
+      ? Math.min(5, Math.max(1, settings.retryBackoffMultiplier))
+      : 1.8;
+
+    const delays = [];
+    for (let i = 0; i < rounds; i++) {
+      delays.push(`${Math.min(maxDelay, Math.round(base * Math.pow(mult, i)))}s`);
+    }
+    return `Schedule: ${delays.join(' -> ')}`;
+  }
+
+  function renderSettingsRetrySchedulePreview(sourceSettings = currentAutoRunSettings) {
+    if (!ui.spAutoRunRetrySchedulePreview) return;
+    const text = formatRetrySchedulePreview(sourceSettings);
+    ui.spAutoRunRetrySchedulePreview.textContent = text;
+    ui.spAutoRunRetrySchedulePreview.title = text;
+  }
+
+  function formatSettingsAutoRunStatus(state, now = Date.now()) {
+    const solved = state.solvedCount;
+    const remainingSec = state.nextActionAt > now ? Math.max(1, Math.ceil((state.nextActionAt - now) / 1000)) : 0;
+
+    if (state.active) {
+      if (state.phase === 'api_retry_wait') {
+        const round = state.apiRetryRound > 0 ? state.apiRetryRound : 1;
+        const maxRounds = currentAutoRunSettings.maxApiRetryRounds || DEFAULT_AUTORUN_SETTINGS.maxApiRetryRounds;
+        const label =
+          remainingSec > 0
+            ? `ALL APIs FAILED • RETRY ${round}/${maxRounds} IN ${remainingSec}s`
+            : `ALL APIs FAILED • RETRY ${round}/${maxRounds}…`;
+        return {
+          tone: 'api-retry-wait',
+          text: label,
+          title: state.lastAllApiError ? `${label} — ${state.lastAllApiError}` : label,
+        };
+      }
+      if (state.phase === 'rpm_wait') {
+        return { tone: 'waiting', text: remainingSec > 0 ? `RPM wait: ${remainingSec}s` : 'RPM wait…' };
+      }
+      if (state.phase === 'delay_wait') {
+        return {
+          tone: 'running',
+          text: remainingSec > 0 ? `Running • Solved: ${solved} • Delay ${remainingSec}s` : `Running • Solved: ${solved}`,
+        };
+      }
+      if (state.phase === 'solving') {
+        return { tone: 'running', text: `Running • Solved: ${solved} • Solving…` };
+      }
+      if (state.phase === 'submitting') {
+        return { tone: 'running', text: `Running • Solved: ${solved} • Submitting…` };
+      }
+      if (state.phase === 'navigating') {
+        return { tone: 'running', text: `Running • Solved: ${solved} • Next task…` };
+      }
+      if (remainingSec > 0) {
+        return { tone: 'running', text: `Running • Solved: ${solved} • Delay ${remainingSec}s` };
+      }
+      return {
+        tone: 'running',
+        text: state.statusText ? `Running • Solved: ${solved} • ${state.statusText}` : `Running • Solved: ${solved}`,
+      };
+    }
+
+    if (state.phase === 'finished_with_errors') {
+      const failedCount = Array.isArray(state.failedTaskList) ? state.failedTaskList.length : 0;
+      const text = `DONE WITH ERRORS: ${solved} solved, ${failedCount} FAILED`;
+      return {
+        tone: 'finished-with-errors',
+        text,
+        title: state.statusText ? `${text} — ${state.statusText}` : text,
+      };
+    }
+    if (state.phase === 'finished') {
+      return { tone: 'finished', text: `Finished (${solved} solved)` };
+    }
+    if (state.phase === 'stopped') {
+      return {
+        tone: 'stopped',
+        text: state.statusText ? `Stopped: ${state.statusText}` : `Stopped (${solved} solved)`,
+      };
+    }
+    return { tone: 'idle', text: 'Idle' };
+  }
+
+  function renderSettingsAutoRunStatusOnly(now = Date.now()) {
+    if (!ui.spAutoRunStatusBadge) return;
+    const { tone, text, title } = formatSettingsAutoRunStatus(currentAutoRun, now);
+    ui.spAutoRunStatusBadge.className = `yk-sp-autorun-badge ${tone}`;
+    ui.spAutoRunStatusBadge.textContent = text;
+    ui.spAutoRunStatusBadge.title = title || text;
+  }
+
+  function renderSettingsAutoRunControls() {
+    if (!ui.spAutoRunToggleBtn) return;
+    const isRunning = Boolean(currentAutoRun.active);
+    ui.spAutoRunToggleBtn.classList.toggle('is-running', isRunning);
+    ui.spAutoRunToggleBtn.textContent = isRunning ? '⏹ Stop Auto-Run' : '▶ Start Auto-Run';
+    ui.spAutoRunToggleBtn.title = isRunning ? 'Stop automated test solving' : 'Start automated test solving';
+    renderSettingsAutoRunStatusOnly(Date.now());
+  }
+
+  function renderSettingsAutoRunInputs(force = false) {
+    if (ui.spAutoRunMinSec && (force || !isSettingsFocusedElement(ui.spAutoRunMinSec))) {
+      ui.spAutoRunMinSec.value = String(currentAutoRunSettings.minSec);
+    }
+    if (ui.spAutoRunMaxSec && (force || !isSettingsFocusedElement(ui.spAutoRunMaxSec))) {
+      ui.spAutoRunMaxSec.value = String(currentAutoRunSettings.maxSec);
+    }
+    if (ui.spAutoRunMaxPerMin && (force || !isSettingsFocusedElement(ui.spAutoRunMaxPerMin))) {
+      ui.spAutoRunMaxPerMin.value = String(currentAutoRunSettings.maxPerMin);
+    }
+    if (ui.spAutoRunMaxApiRetryRounds && (force || !isSettingsFocusedElement(ui.spAutoRunMaxApiRetryRounds))) {
+      ui.spAutoRunMaxApiRetryRounds.value = String(currentAutoRunSettings.maxApiRetryRounds);
+    }
+    if (ui.spAutoRunBaseRetryDelaySec && (force || !isSettingsFocusedElement(ui.spAutoRunBaseRetryDelaySec))) {
+      ui.spAutoRunBaseRetryDelaySec.value = String(currentAutoRunSettings.baseRetryDelaySec);
+    }
+    if (ui.spAutoRunMaxRetryDelaySec && (force || !isSettingsFocusedElement(ui.spAutoRunMaxRetryDelaySec))) {
+      ui.spAutoRunMaxRetryDelaySec.value = String(currentAutoRunSettings.maxRetryDelaySec);
+    }
+    if (ui.spAutoRunStopOnFillError) {
+      ui.spAutoRunStopOnFillError.checked = Boolean(currentAutoRunSettings.stopOnFillError);
+    }
+    if (ui.spAutoRunAutoFinishTest) {
+      ui.spAutoRunAutoFinishTest.checked = Boolean(currentAutoRunSettings.autoFinishTest);
+    }
+    if (ui.spAutoRunSkipUnsolvableTasks) {
+      ui.spAutoRunSkipUnsolvableTasks.checked = Boolean(currentAutoRunSettings.skipUnsolvableTasks);
+    }
+    renderSettingsRetrySchedulePreview(currentAutoRunSettings);
+  }
+
+  async function persistSettingsAutoRunFromInputs() {
+    const nextSettings = normalizeAutoRunSettings({
+      minSec: ui.spAutoRunMinSec ? ui.spAutoRunMinSec.value : currentAutoRunSettings.minSec,
+      maxSec: ui.spAutoRunMaxSec ? ui.spAutoRunMaxSec.value : currentAutoRunSettings.maxSec,
+      maxPerMin: ui.spAutoRunMaxPerMin ? ui.spAutoRunMaxPerMin.value : currentAutoRunSettings.maxPerMin,
+      stopOnFillError: ui.spAutoRunStopOnFillError ? ui.spAutoRunStopOnFillError.checked : currentAutoRunSettings.stopOnFillError,
+      autoFinishTest: ui.spAutoRunAutoFinishTest ? ui.spAutoRunAutoFinishTest.checked : currentAutoRunSettings.autoFinishTest,
+      maxApiRetryRounds: ui.spAutoRunMaxApiRetryRounds ? ui.spAutoRunMaxApiRetryRounds.value : currentAutoRunSettings.maxApiRetryRounds,
+      baseRetryDelaySec: ui.spAutoRunBaseRetryDelaySec ? ui.spAutoRunBaseRetryDelaySec.value : currentAutoRunSettings.baseRetryDelaySec,
+      maxRetryDelaySec: ui.spAutoRunMaxRetryDelaySec ? ui.spAutoRunMaxRetryDelaySec.value : currentAutoRunSettings.maxRetryDelaySec,
+      retryBackoffMultiplier: currentAutoRunSettings.retryBackoffMultiplier,
+      skipUnsolvableTasks: ui.spAutoRunSkipUnsolvableTasks ? ui.spAutoRunSkipUnsolvableTasks.checked : currentAutoRunSettings.skipUnsolvableTasks,
+    });
+
+    currentAutoRunSettings = nextSettings;
+    renderSettingsAutoRunInputs(true);
+    renderSettingsAutoRunStatusOnly(Date.now());
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        await chrome.storage.local.set({ [AUTORUN_SETTINGS_STORAGE_KEY]: currentAutoRunSettings });
+      }
+      showSettingsStatus('Auto-Run saved');
+    } catch {
+      showSettingsStatus('Save failed', 'error');
+    }
+  }
+
+  async function toggleSettingsAutoRun() {
+    if (!ui.spAutoRunToggleBtn) return;
+    ui.spAutoRunToggleBtn.disabled = true;
+    try {
+      if (currentAutoRun.active) {
+        const res = await sendRuntimeMessage({
+          type: 'STOP_AUTORUN',
+          reason: 'Stopped from settings panel',
+        });
+        if (res && res.ok && res.state) {
+          autoRunAbortRequested = true;
+          renderAutoRunControls(res.state);
+          showSettingsStatus('Auto-Run stopped', 'warn');
+        } else {
+          showSettingsStatus(res?.error || 'Failed to stop', 'error');
+        }
+      } else {
+        await persistSettingsAutoRunFromInputs();
+        autoRunAbortRequested = false;
+        const res = await sendRuntimeMessage({ type: 'START_AUTORUN' });
+        if (res && res.ok && res.state) {
+          renderAutoRunControls(res.state);
+          showSettingsStatus('Auto-Run started');
+        } else {
+          showSettingsStatus(res?.error || 'Failed to start', 'error');
+        }
+      }
+    } catch (err) {
+      showSettingsStatus(err?.message || 'Auto-Run error', 'error');
+    } finally {
+      ui.spAutoRunToggleBtn.disabled = false;
+    }
+  }
+
+  function syncResetSolvedConfirmUI() {
+    if (ui.spResetSolvedBtn) {
+      ui.spResetSolvedBtn.classList.toggle('yk-sp-hidden', settingsConfirmResetSolved);
+    }
+    if (ui.spResetSolvedConfirmWrap) {
+      ui.spResetSolvedConfirmWrap.classList.toggle('yk-sp-hidden', !settingsConfirmResetSolved);
+    }
+  }
+
+  function renderSettingsSolvedMemorySummary() {
+    if (!ui.spAutoRunMemorySummary) return;
+    let totalSolved = 0;
+    let totalFailed = 0;
+    for (const entry of Object.values(solvedTasksByTest)) {
+      totalSolved += Object.keys(entry.solved || {}).length;
+      totalFailed += Object.keys(entry.failed || {}).length;
+    }
+
+    const currentTestKey = getTestAndTaskKeys(window.location.href).testKey;
+    const curEntry = currentTestKey ? solvedTasksByTest[currentTestKey] : null;
+    const curSolved = curEntry ? Object.keys(curEntry.solved || {}).length : 0;
+    const curFailed = curEntry ? Object.keys(curEntry.failed || {}).length : 0;
+
+    let text = `Remembered: ${totalSolved} solved, ${totalFailed} failed`;
+    if (curEntry && (curSolved !== totalSolved || curFailed !== totalFailed)) {
+      text += ` (this test: ${curSolved}/${curFailed})`;
+    }
+    const title = `Total across ${Object.keys(solvedTasksByTest).length} test(s): ${totalSolved} solved, ${totalFailed} failed • Current test (${currentTestKey}): ${curSolved} solved, ${curFailed} failed`;
+    ui.spAutoRunMemorySummary.textContent = text;
+    ui.spAutoRunMemorySummary.title = title;
+
+    if (ui.spResetSolvedBtn) {
+      ui.spResetSolvedBtn.disabled = totalSolved === 0 && totalFailed === 0;
+    }
+    if (totalSolved === 0 && totalFailed === 0 && settingsConfirmResetSolved) {
+      settingsConfirmResetSolved = false;
+      syncResetSolvedConfirmUI();
+    }
+  }
+
+  async function confirmClearSolvedMemory() {
+    settingsConfirmResetSolved = false;
+    syncResetSolvedConfirmUI();
+    try {
+      const res = await sendRuntimeMessage({ type: 'CLEAR_SOLVED_MEMORY' });
+      if (res && res.ok) {
+        solvedTasksByTest = {};
+        renderSettingsSolvedMemorySummary();
+        showSettingsStatus('Solved memory cleared');
+      } else {
+        showSettingsStatus(res?.error || 'Failed to clear', 'error');
+      }
+    } catch (err) {
+      showSettingsStatus(err?.message || 'Failed to clear', 'error');
+    }
+  }
+
+  // ---- Budget Tab Rendering & Logic ----
+
+  function renderSettingsBudget(forceInputs = false) {
+    if (!ui.spRemainingDisplay) return;
+    const { remaining, totalBudget, totalSpent, requestCount, lastCost, lastRequestUnknownPricing } = currentBudget;
+    const pctSpent = totalBudget > 0 ? Math.min(100, Math.max(0, (totalSpent / totalBudget) * 100)) : 0;
+
+    ui.spRemainingDisplay.textContent = `${formatUsdFixed(remaining, 2)} / ${formatUsdFixed(totalBudget, 2)}`;
+    if (ui.spTotalSpentDisplay) ui.spTotalSpentDisplay.textContent = formatUsdFixed(totalSpent, 4);
+    if (ui.spRequestCountDisplay) ui.spRequestCountDisplay.textContent = String(requestCount);
+    if (ui.spLastCostDisplay) {
+      ui.spLastCostDisplay.textContent = lastRequestUnknownPricing ? 'N/A' : formatUsdFixed(lastCost, 4);
+    }
+
+    if (ui.spRemainingBudgetInput && (forceInputs || !isSettingsFocusedElement(ui.spRemainingBudgetInput))) {
+      ui.spRemainingBudgetInput.value = remaining.toFixed(2);
+    }
+    if (ui.spTotalBudgetInput && (forceInputs || !isSettingsFocusedElement(ui.spTotalBudgetInput))) {
+      ui.spTotalBudgetInput.value = totalBudget.toFixed(2);
+    }
+
+    if (ui.spBudgetProgressBar) {
+      ui.spBudgetProgressBar.setAttribute('aria-valuenow', String(Math.round(pctSpent)));
+    }
+    if (ui.spBudgetProgressFill) {
+      ui.spBudgetProgressFill.style.width = `${pctSpent}%`;
+    }
+
+    const stateClass =
+      remaining <= 0 ? 'depleted' : totalBudget > 0 && remaining / totalBudget <= 0.2 ? 'low' : '';
+    ui.spRemainingDisplay.classList.remove('low', 'depleted');
+    if (ui.spBudgetProgressFill) ui.spBudgetProgressFill.classList.remove('low', 'depleted');
+    if (stateClass) {
+      ui.spRemainingDisplay.classList.add(stateClass);
+      if (ui.spBudgetProgressFill) ui.spBudgetProgressFill.classList.add(stateClass);
+    }
+  }
+
+  async function saveSettingsBudget() {
+    const parsedRemaining = parseDecimalInput(ui.spRemainingBudgetInput ? ui.spRemainingBudgetInput.value : '');
+    const parsedTotal = parseDecimalInput(ui.spTotalBudgetInput ? ui.spTotalBudgetInput.value : '');
+    if (parsedRemaining === null || parsedTotal === null) {
+      setSettingsHint(ui.spBudgetErrorHint, 'Enter valid non-negative amounts (. or ,).', 'error');
+      return;
+    }
+    setSettingsHint(ui.spBudgetErrorHint, '');
+    const remaining = parsedRemaining;
+    const maxBudget = remaining > parsedTotal ? remaining : parsedTotal;
+
+    if (ui.spSaveBudgetBtn) ui.spSaveBudgetBtn.disabled = true;
+    try {
+      const res = await sendRuntimeMessage({
+        type: 'UPDATE_BUDGET',
+        remaining,
+        maxBudget,
+      });
+      if (res && res.ok) {
+        if (res.qaBudget) {
+          renderBudgetBadge(res.qaBudget);
+        }
+        renderSettingsBudget(true);
+        showSettingsStatus('Budget updated');
+      } else {
+        setSettingsHint(ui.spBudgetErrorHint, res?.error || 'Failed to update budget.', 'error');
+      }
+    } catch (err) {
+      setSettingsHint(ui.spBudgetErrorHint, err?.message || 'Failed to update budget.', 'error');
+    } finally {
+      if (ui.spSaveBudgetBtn) ui.spSaveBudgetBtn.disabled = false;
+    }
+  }
+
+  async function resetSettingsBudgetSpent() {
+    setSettingsHint(ui.spBudgetErrorHint, '');
+    if (ui.spResetSpentBtn) ui.spResetSpentBtn.disabled = true;
+    try {
+      const res = await sendRuntimeMessage({
+        type: 'UPDATE_BUDGET',
+        resetSpent: true,
+      });
+      if (res && res.ok) {
+        if (res.qaBudget) {
+          renderBudgetBadge(res.qaBudget);
+        }
+        renderSettingsBudget(true);
+        showSettingsStatus('Spent reset');
+      } else {
+        setSettingsHint(ui.spBudgetErrorHint, res?.error || 'Failed to reset spent.', 'error');
+      }
+    } catch (err) {
+      setSettingsHint(ui.spBudgetErrorHint, err?.message || 'Failed to reset spent.', 'error');
+    } finally {
+      if (ui.spResetSpentBtn) ui.spResetSpentBtn.disabled = false;
+    }
+  }
+
+  // ---- Logs Tab Rendering & Logic ----
+
+  function renderSettingsLogs() {
+    if (!ui.spLogsConsole || !ui.spLogsCountBadge) return;
+    const logs = Array.isArray(currentLogs) ? currentLogs : [];
+    ui.spLogsCountBadge.textContent = String(logs.length);
+    ui.spLogsConsole.textContent = '';
+
+    if (logs.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'yk-sp-logs-empty';
+      empty.textContent = 'No logs yet. Activity and errors will appear here live.';
+      ui.spLogsConsole.appendChild(empty);
+      return;
+    }
+
+    for (const entry of logs) {
+      const rawLevel = entry && typeof entry.level === 'string' ? entry.level.toLowerCase() : 'info';
+      const level = ['info', 'success', 'warn', 'error'].includes(rawLevel) ? rawLevel : 'info';
+      const hasDetails = Boolean(entry && entry.details && String(entry.details).trim());
+      const logId = String(entry?.id || `${entry?.ts}_${entry?.message}`);
+      const isExpanded = hasDetails && expandedSettingsLogIds.has(logId);
+
+      const row = document.createElement('div');
+      row.className = `yk-sp-log-entry level-${level}`;
+      if (hasDetails) row.classList.add('has-details');
+
+      const head = document.createElement('div');
+      head.className = 'yk-sp-log-head';
+
+      const time = document.createElement('span');
+      time.className = 'yk-sp-log-time';
+      time.textContent = formatLogTimestamp(entry?.ts);
+
+      const msg = document.createElement('span');
+      msg.className = 'yk-sp-log-message';
+      msg.textContent = String(entry?.message || '');
+
+      head.appendChild(time);
+      head.appendChild(msg);
+
+      if (hasDetails) {
+        const caret = document.createElement('span');
+        caret.className = 'yk-sp-log-caret';
+        caret.textContent = isExpanded ? '▾' : '▸';
+        head.appendChild(caret);
+
+        row.title = isExpanded ? 'Click to hide details' : 'Click to expand details';
+        row.addEventListener('click', () => {
+          if (expandedSettingsLogIds.has(logId)) {
+            expandedSettingsLogIds.delete(logId);
+          } else {
+            expandedSettingsLogIds.add(logId);
+          }
+          renderSettingsLogs();
+        });
+      }
+
+      row.appendChild(head);
+
+      if (hasDetails && isExpanded) {
+        const details = document.createElement('pre');
+        details.className = 'yk-sp-log-details';
+        details.textContent = String(entry.details);
+        row.appendChild(details);
+      }
+
+      ui.spLogsConsole.appendChild(row);
+    }
+  }
+
+  async function copySettingsLogs() {
+    const logs = Array.isArray(currentLogs) ? currentLogs : [];
+    if (logs.length === 0) {
+      showSettingsStatus('No logs to copy', 'warn');
+      return;
+    }
+    const text = logs
+      .map((entry) => {
+        const level = String(entry?.level || 'info').toUpperCase();
+        const head = `[${formatLogTimestamp(entry?.ts)}] [${level}] ${entry?.message || ''}`;
+        return entry?.details ? `${head}\n  ${String(entry.details)}` : head;
+      })
+      .join('\n');
+
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      if (ui.spCopyLogsBtn) {
+        const prev = ui.spCopyLogsBtn.textContent;
+        ui.spCopyLogsBtn.textContent = 'Copied!';
+        setTimeout(() => {
+          if (ui.spCopyLogsBtn) ui.spCopyLogsBtn.textContent = prev;
+        }, 1200);
+      }
+      showSettingsStatus('Logs copied');
+    } else {
+      showSettingsStatus('Copy failed', 'error');
+      showToast('Could not copy logs to clipboard.', 'error', { autoHideMs: 2800 });
+    }
+  }
+
+  // ---- Mount Settings Panel DOM ----
+
+  function makeEl(tag, className = '', text = '') {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== '') el.textContent = text;
+    return el;
+  }
+
+  function mountSettingsPanel(shadow) {
+    const panel = makeEl('section', 'yk-sp-panel hidden');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-modal', 'false');
+    panel.setAttribute('aria-label', 'YaKlass QA Assistant Settings');
+    panel.setAttribute('tabindex', '-1');
+
+    // Event isolation: stop bubbling to YaKlass page WITHOUT preventDefault()
+    for (const evtName of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut', 'wheel']) {
+      panel.addEventListener(evtName, (e) => {
+        e.stopPropagation();
+        if (evtName === 'keydown' && e.key === 'Escape' && isSettingsOpen) {
+          setSettingsOpen(false);
+          if (ui.settingsToggleBtn) ui.settingsToggleBtn.focus();
+        }
+      });
+    }
+
+    // Header (draggable)
+    const header = makeEl('div', 'yk-sp-header');
+    const headerLeft = makeEl('div', 'yk-sp-header-left');
+    const title = makeEl('span', 'yk-sp-title', 'Settings');
+    const headerActiveWrap = makeEl('span', 'yk-sp-header-active');
+    const headerDot = makeEl('span', 'yk-sp-dot');
+    const headerActiveText = makeEl('span', 'yk-sp-header-active-text', 'No provider');
+    headerActiveWrap.appendChild(headerDot);
+    headerActiveWrap.appendChild(headerActiveText);
+    headerLeft.appendChild(title);
+    headerLeft.appendChild(headerActiveWrap);
+
+    const headerRight = makeEl('div', 'yk-sp-header-right');
+    const statusMsg = makeEl('span', 'yk-sp-status-msg');
+    statusMsg.setAttribute('role', 'status');
+    statusMsg.setAttribute('aria-live', 'polite');
+
+    const closeBtn = makeEl('button', 'yk-sp-close-btn', '×');
+    closeBtn.type = 'button';
+    closeBtn.title = 'Close settings';
+    closeBtn.setAttribute('aria-label', 'Close settings');
+    closeBtn.addEventListener('click', () => setSettingsOpen(false));
+
+    headerRight.appendChild(statusMsg);
+    headerRight.appendChild(closeBtn);
+    header.appendChild(headerLeft);
+    header.appendChild(headerRight);
+
+    // Header drag behavior within viewport bounds
+    header.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('button')) return;
+      const rect = panel.getBoundingClientRect();
+      const offsetX = e.clientX - rect.left;
+      const offsetY = e.clientY - rect.top;
+      header.classList.add('dragging');
+      settingsDraggedPosition = { left: rect.left, top: rect.top };
+
+      const onMove = (moveEvent) => {
+        const curRect = panel.getBoundingClientRect();
+        const maxLeft = Math.max(8, window.innerWidth - curRect.width - 8);
+        const maxTop = Math.max(8, window.innerHeight - curRect.height - 8);
+        const nextLeft = Math.min(maxLeft, Math.max(8, moveEvent.clientX - offsetX));
+        const nextTop = Math.min(maxTop, Math.max(8, moveEvent.clientY - offsetY));
+        settingsDraggedPosition = { left: nextLeft, top: nextTop };
+        panel.style.right = 'auto';
+        panel.style.bottom = 'auto';
+        panel.style.left = `${nextLeft}px`;
+        panel.style.top = `${nextTop}px`;
+      };
+
+      const onUp = () => {
+        header.classList.remove('dragging');
+        window.removeEventListener('mousemove', onMove, true);
+        window.removeEventListener('mouseup', onUp, true);
+      };
+
+      window.addEventListener('mousemove', onMove, true);
+      window.addEventListener('mouseup', onUp, true);
+      e.preventDefault();
+    });
+
+    // Tabs bar
+    const tabsBar = makeEl('div', 'yk-sp-tabs');
+    tabsBar.setAttribute('role', 'tablist');
+    const tabDefs = [
+      { key: 'providers', label: 'Providers' },
+      { key: 'autorun', label: 'Auto-Run' },
+      { key: 'budget', label: 'Budget' },
+      { key: 'logs', label: 'Logs' },
+    ];
+    const tabBtns = {};
+    for (const def of tabDefs) {
+      const btn = makeEl('button', `yk-sp-tab-btn${def.key === activeSettingsTab ? ' active' : ''}`, def.label);
+      btn.type = 'button';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', String(def.key === activeSettingsTab));
+      btn.addEventListener('click', () => setSettingsTab(def.key, true));
+      tabBtns[def.key] = btn;
+      tabsBar.appendChild(btn);
+    }
+
+    // Body container
+    const body = makeEl('div', 'yk-sp-body');
+
+    // ==================== TAB 1: PROVIDERS ====================
+    const paneProviders = makeEl('div', 'yk-sp-pane');
+
+    // Active provider strip
+    const activeStrip = makeEl('div', 'yk-sp-active-strip');
+    const activeStripInfo = makeEl('div', 'yk-sp-active-strip-info');
+    const spActiveDot = makeEl('span', 'yk-sp-dot');
+    const spActivePrefix = makeEl('span', 'yk-sp-active-prefix', 'Active:');
+    const spActiveLabel = makeEl('span', 'yk-sp-active-text', 'None configured');
+    activeStripInfo.appendChild(spActiveDot);
+    activeStripInfo.appendChild(spActivePrefix);
+    activeStripInfo.appendChild(spActiveLabel);
+
+    const spNextProviderBtn = makeEl('button', 'yk-sp-chip-btn', 'Next ↻');
+    spNextProviderBtn.type = 'button';
+    spNextProviderBtn.title = 'Force-switch to the next enabled provider';
+    spNextProviderBtn.addEventListener('click', async () => {
+      try {
+        const res = await sendRuntimeMessage({ type: 'NEXT_ACTIVE_PROFILE' });
+        if (res && res.ok && res.profile) {
+          showSettingsStatus(`Active: ${res.profile.name}`);
+        } else {
+          showSettingsStatus(res?.error || 'No backup provider', 'warn');
+        }
+      } catch (err) {
+        showSettingsStatus(err?.message || 'Switch failed', 'error');
+      }
+    });
+
+    activeStrip.appendChild(activeStripInfo);
+    activeStrip.appendChild(spNextProviderBtn);
+    paneProviders.appendChild(activeStrip);
+
+    // Providers card
+    const provCard = makeEl('div', 'yk-sp-card');
+    const provHeader = makeEl('div', 'yk-sp-section-header');
+    const provTitleGrp = makeEl('div', 'yk-sp-title-group');
+    provTitleGrp.appendChild(makeEl('h3', 'yk-sp-section-title', 'Providers'));
+    const spProvidersCountBadge = makeEl('span', 'yk-sp-count-badge', '0');
+    provTitleGrp.appendChild(spProvidersCountBadge);
+
+    const provToolbar = makeEl('div', 'yk-sp-toolbar');
+    const spResetStatusesBtn = makeEl('button', 'yk-sp-subtle-btn', 'Reset Statuses');
+    spResetStatusesBtn.type = 'button';
+    spResetStatusesBtn.title = 'Clear all cooldowns, errors, and invalid statuses';
+    spResetStatusesBtn.addEventListener('click', async () => {
+      try {
+        const res = await sendRuntimeMessage({ type: 'RESET_PROFILE_STATUSES' });
+        if (res && res.ok) {
+          showSettingsStatus('Statuses reset');
+        } else {
+          showSettingsStatus(res?.error || 'Reset failed', 'error');
+        }
+      } catch (err) {
+        showSettingsStatus(err?.message || 'Reset failed', 'error');
+      }
+    });
+
+    const spAddProviderBtn = makeEl('button', 'yk-sp-accent-btn', '+ Add Provider');
+    spAddProviderBtn.type = 'button';
+    spAddProviderBtn.addEventListener('click', () => {
+      void openSettingsProviderForm(null);
+    });
+
+    provToolbar.appendChild(spResetStatusesBtn);
+    provToolbar.appendChild(spAddProviderBtn);
+    provHeader.appendChild(provTitleGrp);
+    provHeader.appendChild(provToolbar);
+    provCard.appendChild(provHeader);
+
+    // Test-mode / Auto-Switch Lock bar
+    const testBar = makeEl('div', 'yk-sp-test-bar');
+    const spLockAutoSwitchPill = makeEl('label', 'yk-sp-lock-pill');
+    spLockAutoSwitchPill.title = 'Test mode: never auto-switch to other APIs on error or images';
+    const spLockAutoSwitchCb = makeEl('input', '');
+    spLockAutoSwitchCb.type = 'checkbox';
+    spLockAutoSwitchCb.checked = currentProfilesStore.disableAutoSwitch === true;
+    spLockAutoSwitchCb.addEventListener('change', async () => {
+      const nextDisabled = spLockAutoSwitchCb.checked;
+      spLockAutoSwitchPill.classList.toggle('is-locked', nextDisabled);
+      try {
+        const res = await sendRuntimeMessage({
+          type: 'SET_AUTO_SWITCH_DISABLED',
+          disabled: nextDisabled,
+        });
+        if (res && res.ok) {
+          showSettingsStatus(
+            nextDisabled ? '🔒 Auto-Switch locked' : '🔓 Auto-Switch unlocked',
+            nextDisabled ? 'warn' : 'success'
+          );
+        } else {
+          spLockAutoSwitchCb.checked = !nextDisabled;
+          spLockAutoSwitchPill.classList.toggle('is-locked', !nextDisabled);
+          showSettingsStatus(res?.error || 'Update failed', 'error');
+        }
+      } catch (err) {
+        spLockAutoSwitchCb.checked = !nextDisabled;
+        spLockAutoSwitchPill.classList.toggle('is-locked', !nextDisabled);
+        showSettingsStatus(err?.message || 'Update failed', 'error');
+      }
+    });
+    const spLockText = makeEl('span', '', '🔒 Lock Active (No Auto-Switch)');
+    spLockAutoSwitchPill.appendChild(spLockAutoSwitchCb);
+    spLockAutoSwitchPill.appendChild(spLockText);
+
+    const spEnableAllBtn = makeEl('button', 'yk-sp-subtle-btn', 'Enable All');
+    spEnableAllBtn.type = 'button';
+    spEnableAllBtn.title = 'Re-enable all provider profiles';
+    spEnableAllBtn.addEventListener('click', async () => {
+      spEnableAllBtn.disabled = true;
+      try {
+        const res = await sendRuntimeMessage({ type: 'ENABLE_ALL_PROFILES' });
+        if (res && res.ok) {
+          showSettingsStatus('All providers enabled');
+        } else {
+          showSettingsStatus(res?.error || 'Failed to enable all', 'error');
+        }
+      } catch (err) {
+        showSettingsStatus(err?.message || 'Failed to enable all', 'error');
+      } finally {
+        renderSettingsActiveStrip();
+      }
+    });
+
+    testBar.appendChild(spLockAutoSwitchPill);
+    testBar.appendChild(spEnableAllBtn);
+    provCard.appendChild(testBar);
+
+    // List view
+    const spProvidersListView = makeEl('div', '');
+    const spProvidersList = makeEl('div', 'yk-sp-providers-list');
+    spProvidersList.setAttribute('role', 'list');
+    const spProvidersEmptyState = makeEl('div', 'yk-sp-empty yk-sp-hidden', 'No providers configured yet. Click + Add Provider to get started.');
+    spProvidersListView.appendChild(spProvidersList);
+    spProvidersListView.appendChild(spProvidersEmptyState);
+    provCard.appendChild(spProvidersListView);
+
+    // Add / Edit Provider Form
+    const spProviderForm = makeEl('form', 'yk-sp-form yk-sp-hidden');
+    spProviderForm.setAttribute('novalidate', '');
+    spProviderForm.addEventListener('submit', handleSettingsSaveProviderForm);
+
+    const formHeader = makeEl('div', 'yk-sp-form-header');
+    const spProviderFormTitle = makeEl('span', 'yk-sp-form-title', 'Add Provider');
+    const spCancelProviderTopBtn = makeEl('button', 'yk-sp-row-icon-btn', '×');
+    spCancelProviderTopBtn.type = 'button';
+    spCancelProviderTopBtn.setAttribute('aria-label', 'Cancel');
+    spCancelProviderTopBtn.addEventListener('click', closeSettingsProviderForm);
+    formHeader.appendChild(spProviderFormTitle);
+    formHeader.appendChild(spCancelProviderTopBtn);
+    spProviderForm.appendChild(formHeader);
+
+    // Row 1: Provider preset + Display Name
+    const row1 = makeEl('div', 'yk-sp-form-row-2');
+    const fType = makeEl('div', 'yk-sp-field');
+    fType.appendChild(makeEl('label', '', 'Provider'));
+    const spFormProviderType = makeEl('select', '');
+    spFormProviderType.addEventListener('change', () => {
+      applySettingsPresetToForm(spFormProviderType.value, { keepApiKey: true });
+    });
+    fType.appendChild(spFormProviderType);
+
+    const fName = makeEl('div', 'yk-sp-field');
+    fName.appendChild(makeEl('label', '', 'Display Name'));
+    const spFormProviderName = makeEl('input', '');
+    spFormProviderName.type = 'text';
+    spFormProviderName.placeholder = 'e.g. Gemini Backup';
+    spFormProviderName.autocomplete = 'off';
+    spFormProviderName.spellcheck = false;
+    fName.appendChild(spFormProviderName);
+
+    row1.appendChild(fType);
+    row1.appendChild(fName);
+    spProviderForm.appendChild(row1);
+
+    // API Key row
+    const fKey = makeEl('div', 'yk-sp-field');
+    const keyLabelRow = makeEl('div', 'yk-sp-label-row');
+    keyLabelRow.appendChild(makeEl('label', '', 'API Key'));
+    const keyActions = makeEl('div', 'yk-sp-key-actions');
+    const spProviderKeyHint = makeEl('span', 'yk-sp-key-hint yk-sp-hidden');
+    const spProviderKeyLink = makeEl('a', 'yk-sp-key-link yk-sp-hidden', 'Get API Key ↗');
+    spProviderKeyLink.target = '_blank';
+    spProviderKeyLink.rel = 'noopener noreferrer';
+    keyActions.appendChild(spProviderKeyHint);
+    keyActions.appendChild(spProviderKeyLink);
+    keyLabelRow.appendChild(keyActions);
+    fKey.appendChild(keyLabelRow);
+
+    const keyInputWrap = makeEl('div', 'yk-sp-input-action');
+    const spFormApiKey = makeEl('input', '');
+    spFormApiKey.type = 'password';
+    spFormApiKey.placeholder = 'Paste API key...';
+    spFormApiKey.autocomplete = 'off';
+    spFormApiKey.spellcheck = false;
+
+    const spToggleFormKeyBtn = makeEl('button', 'yk-sp-secondary-btn', 'Show');
+    spToggleFormKeyBtn.type = 'button';
+    spToggleFormKeyBtn.setAttribute('aria-pressed', 'false');
+    spToggleFormKeyBtn.addEventListener('click', () => {
+      const hidden = spFormApiKey.type === 'password';
+      spFormApiKey.type = hidden ? 'text' : 'password';
+      spToggleFormKeyBtn.textContent = hidden ? 'Hide' : 'Show';
+      spToggleFormKeyBtn.setAttribute('aria-pressed', String(hidden));
+    });
+    keyInputWrap.appendChild(spFormApiKey);
+    keyInputWrap.appendChild(spToggleFormKeyBtn);
+    fKey.appendChild(keyInputWrap);
+    spProviderForm.appendChild(fKey);
+
+    // Base URL row (always visible & editable)
+    const fBase = makeEl('div', 'yk-sp-field');
+    const baseLabelRow = makeEl('div', 'yk-sp-label-row');
+    baseLabelRow.appendChild(makeEl('label', '', 'Base URL'));
+    const spToggleBaseUrlBtn = makeEl('button', 'yk-sp-link-btn yk-sp-hidden', 'Hide');
+    spToggleBaseUrlBtn.type = 'button';
+    spToggleBaseUrlBtn.addEventListener('click', () => {
+      settingsFormBaseUrlExpanded = false;
+      updateSettingsBaseUrlVisibility(spFormProviderType.value);
+    });
+    baseLabelRow.appendChild(spToggleBaseUrlBtn);
+    fBase.appendChild(baseLabelRow);
+
+    const spFormBaseUrlInputWrap = makeEl('div', '');
+    const spFormBaseUrl = makeEl('input', '');
+    spFormBaseUrl.type = 'text';
+    spFormBaseUrl.placeholder = 'https://api.example.com/v1';
+    spFormBaseUrl.autocomplete = 'off';
+    spFormBaseUrl.spellcheck = false;
+    spFormBaseUrl.addEventListener('input', () => {
+      spFormBaseUrlPreview.textContent = spFormBaseUrl.value.trim();
+    });
+    spFormBaseUrlInputWrap.appendChild(spFormBaseUrl);
+
+    const spFormBaseUrlCollapsedHint = makeEl('div', 'yk-sp-collapsed-url yk-sp-hidden');
+    const spFormBaseUrlPreview = makeEl('span', 'yk-sp-mono-truncate');
+    const spExpandBaseUrlBtn = makeEl('button', 'yk-sp-link-btn', 'Edit URL');
+    spExpandBaseUrlBtn.type = 'button';
+    spExpandBaseUrlBtn.addEventListener('click', () => {
+      settingsFormBaseUrlExpanded = true;
+      updateSettingsBaseUrlVisibility(spFormProviderType.value);
+      spFormBaseUrl.focus();
+    });
+    spFormBaseUrlCollapsedHint.appendChild(spFormBaseUrlPreview);
+    spFormBaseUrlCollapsedHint.appendChild(spExpandBaseUrlBtn);
+
+    fBase.appendChild(spFormBaseUrlInputWrap);
+    fBase.appendChild(spFormBaseUrlCollapsedHint);
+    spProviderForm.appendChild(fBase);
+
+    // Model selector row
+    const fModel = makeEl('div', 'yk-sp-field');
+    const modelLabelRow = makeEl('div', 'yk-sp-label-row');
+    modelLabelRow.appendChild(makeEl('label', '', 'Model'));
+    const spFormSelectedModelPreview = makeEl('span', 'yk-sp-mono-hint');
+    modelLabelRow.appendChild(spFormSelectedModelPreview);
+    fModel.appendChild(modelLabelRow);
+
+    const modelSelectWrap = makeEl('div', 'yk-sp-input-action');
+    const spFormModelSelect = makeEl('select', '');
+    spFormModelSelect.addEventListener('change', () => {
+      if (spFormModelSelect.value) {
+        spFormCustomModelInput.value = '';
+      }
+      updateSettingsSelectedModelPreview();
+    });
+    const spFormFetchModelsBtn = makeEl('button', 'yk-sp-secondary-btn', 'Fetch Models');
+    spFormFetchModelsBtn.type = 'button';
+    spFormFetchModelsBtn.title = 'Fetch available models from this provider API';
+    spFormFetchModelsBtn.addEventListener('click', handleSettingsFetchModels);
+    modelSelectWrap.appendChild(spFormModelSelect);
+    modelSelectWrap.appendChild(spFormFetchModelsBtn);
+    fModel.appendChild(modelSelectWrap);
+
+    const spFormCustomModelInput = makeEl('input', '');
+    spFormCustomModelInput.type = 'text';
+    spFormCustomModelInput.placeholder = 'Filter list or enter custom model ID...';
+    spFormCustomModelInput.autocomplete = 'off';
+    spFormCustomModelInput.spellcheck = false;
+    spFormCustomModelInput.addEventListener('input', () => {
+      renderSettingsFormModelOptions(spFormProviderType.value, {
+        filter: spFormCustomModelInput.value,
+        preferredValue: spFormModelSelect.value,
+      });
+      updateSettingsSelectedModelPreview();
+    });
+    fModel.appendChild(spFormCustomModelInput);
+
+    const spFormFetchStatus = makeEl('p', 'yk-sp-hint yk-sp-hidden');
+    spFormFetchStatus.setAttribute('role', 'status');
+    fModel.appendChild(spFormFetchStatus);
+    spProviderForm.appendChild(fModel);
+
+    // Reasoning + Vision
+    const rowRV = makeEl('div', 'yk-sp-form-row-2 align-end');
+    const fReason = makeEl('div', 'yk-sp-field');
+    fReason.appendChild(makeEl('label', '', 'Reasoning Level'));
+    const spFormReasoningLevel = makeEl('select', '');
+    for (const [val, lbl] of [
+      ['default', 'Default (off)'],
+      ['low', 'low'],
+      ['medium', 'medium'],
+      ['high', 'high'],
+      ['xhigh', 'xhigh'],
+    ]) {
+      const opt = makeEl('option', '', lbl);
+      opt.value = val;
+      spFormReasoningLevel.appendChild(opt);
+    }
+    fReason.appendChild(spFormReasoningLevel);
+
+    const visionLabel = makeEl('label', 'yk-sp-checkbox-box');
+    visionLabel.title = 'When unchecked, this text-only provider is skipped on tasks with images.';
+    const spFormSupportsVision = makeEl('input', 'yk-sp-cb');
+    spFormSupportsVision.type = 'checkbox';
+    visionLabel.appendChild(spFormSupportsVision);
+    visionLabel.appendChild(makeEl('span', '', 'Supports Images / Vision 👁'));
+
+    rowRV.appendChild(fReason);
+    rowRV.appendChild(visionLabel);
+    spProviderForm.appendChild(rowRV);
+
+    // Pricing
+    const rowPrice = makeEl('div', 'yk-sp-form-row-2');
+    const fInPrice = makeEl('div', 'yk-sp-field');
+    fInPrice.appendChild(makeEl('label', '', 'Input ($/1M)'));
+    const spFormInputPrice = makeEl('input', '');
+    spFormInputPrice.type = 'text';
+    spFormInputPrice.inputMode = 'decimal';
+    spFormInputPrice.value = '0';
+    spFormInputPrice.placeholder = '0';
+    spFormInputPrice.autocomplete = 'off';
+    spFormInputPrice.spellcheck = false;
+    fInPrice.appendChild(spFormInputPrice);
+
+    const fOutPrice = makeEl('div', 'yk-sp-field');
+    fOutPrice.appendChild(makeEl('label', '', 'Output ($/1M)'));
+    const spFormOutputPrice = makeEl('input', '');
+    spFormOutputPrice.type = 'text';
+    spFormOutputPrice.inputMode = 'decimal';
+    spFormOutputPrice.value = '0';
+    spFormOutputPrice.placeholder = '0';
+    spFormOutputPrice.autocomplete = 'off';
+    spFormOutputPrice.spellcheck = false;
+    fOutPrice.appendChild(spFormOutputPrice);
+
+    rowPrice.appendChild(fInPrice);
+    rowPrice.appendChild(fOutPrice);
+    spProviderForm.appendChild(rowPrice);
+
+    const spFormErrorHint = makeEl('p', 'yk-sp-hint error yk-sp-hidden');
+    spFormErrorHint.setAttribute('role', 'alert');
+    spProviderForm.appendChild(spFormErrorHint);
+
+    const formActions = makeEl('div', 'yk-sp-form-actions');
+    const spCancelProviderBtn = makeEl('button', 'yk-sp-secondary-btn', 'Cancel');
+    spCancelProviderBtn.type = 'button';
+    spCancelProviderBtn.addEventListener('click', closeSettingsProviderForm);
+    const spSaveProviderBtn = makeEl('button', 'yk-sp-primary-btn', 'Save Provider');
+    spSaveProviderBtn.type = 'submit';
+    formActions.appendChild(spCancelProviderBtn);
+    formActions.appendChild(spSaveProviderBtn);
+    spProviderForm.appendChild(formActions);
+
+    provCard.appendChild(spProviderForm);
+    paneProviders.appendChild(provCard);
+
+    // ==================== TAB 2: AUTO-RUN ====================
+    const paneAutoRun = makeEl('div', 'yk-sp-pane yk-sp-hidden');
+    const arCard = makeEl('div', 'yk-sp-card');
+
+    const arHeader = makeEl('div', 'yk-sp-section-header');
+    arHeader.appendChild(makeEl('h3', 'yk-sp-section-title', 'Auto-Run Test (Autopilot)'));
+    arCard.appendChild(arHeader);
+
+    const arControlsRow = makeEl('div', 'yk-sp-autorun-row');
+    const spAutoRunToggleBtn = makeEl('button', 'yk-sp-autorun-toggle-btn', '▶ Start Auto-Run');
+    spAutoRunToggleBtn.type = 'button';
+    spAutoRunToggleBtn.addEventListener('click', toggleSettingsAutoRun);
+    const spAutoRunStatusBadge = makeEl('span', 'yk-sp-autorun-badge idle', 'Idle');
+    spAutoRunStatusBadge.setAttribute('role', 'status');
+    spAutoRunStatusBadge.setAttribute('aria-live', 'polite');
+    arControlsRow.appendChild(spAutoRunToggleBtn);
+    arControlsRow.appendChild(spAutoRunStatusBadge);
+    arCard.appendChild(arControlsRow);
+
+    // Timing & RPM grid
+    const arGrid1 = makeEl('div', 'yk-sp-grid-3');
+    const mkNumField = (labelText, min, max, defaultVal, hintText = '') => {
+      const wrap = makeEl('div', 'yk-sp-compact-field');
+      wrap.appendChild(makeEl('label', '', labelText));
+      const inp = makeEl('input', '');
+      inp.type = 'number';
+      inp.min = String(min);
+      inp.max = String(max);
+      inp.step = '1';
+      inp.value = String(defaultVal);
+      wrap.appendChild(inp);
+      if (hintText) wrap.appendChild(makeEl('span', 'yk-sp-field-micro-hint', hintText));
+      return { wrap, inp };
+    };
+
+    const fMin = mkNumField('Min sec', 3, 600, DEFAULT_AUTORUN_SETTINGS.minSec);
+    const fMax = mkNumField('Max sec', 3, 600, DEFAULT_AUTORUN_SETTINGS.maxSec);
+    const fRpm = mkNumField('Max tasks/min', 1, 60, DEFAULT_AUTORUN_SETTINGS.maxPerMin, 'Gemini Free: 4–5');
+    arGrid1.appendChild(fMin.wrap);
+    arGrid1.appendChild(fMax.wrap);
+    arGrid1.appendChild(fRpm.wrap);
+    arCard.appendChild(arGrid1);
+
+    // Retry backoff grid
+    const arGrid2 = makeEl('div', 'yk-sp-grid-3');
+    const fRounds = mkNumField('Retry rounds', 1, 15, DEFAULT_AUTORUN_SETTINGS.maxApiRetryRounds);
+    const fFirstW = mkNumField('First wait (s)', 5, 300, DEFAULT_AUTORUN_SETTINGS.baseRetryDelaySec);
+    const fMaxW = mkNumField('Max wait (s)', 30, 1800, DEFAULT_AUTORUN_SETTINGS.maxRetryDelaySec);
+    arGrid2.appendChild(fRounds.wrap);
+    arGrid2.appendChild(fFirstW.wrap);
+    arGrid2.appendChild(fMaxW.wrap);
+    arCard.appendChild(arGrid2);
+
+    const spAutoRunRetrySchedulePreview = makeEl('p', 'yk-sp-schedule-hint', '');
+    spAutoRunRetrySchedulePreview.setAttribute('aria-live', 'polite');
+    arCard.appendChild(spAutoRunRetrySchedulePreview);
+
+    for (const inp of [fMin.inp, fMax.inp, fRpm.inp, fRounds.inp, fFirstW.inp, fMaxW.inp]) {
+      inp.addEventListener('change', persistSettingsAutoRunFromInputs);
+      inp.addEventListener('blur', persistSettingsAutoRunFromInputs);
+    }
+    for (const inp of [fRounds.inp, fFirstW.inp, fMaxW.inp]) {
+      inp.addEventListener('input', () => {
+        const previewSettings = normalizeAutoRunSettings({
+          ...currentAutoRunSettings,
+          maxApiRetryRounds: fRounds.inp.value,
+          baseRetryDelaySec: fFirstW.inp.value,
+          maxRetryDelaySec: fMaxW.inp.value,
+        });
+        renderSettingsRetrySchedulePreview(previewSettings);
+      });
+    }
+
+    // Checkboxes
+    const arChecks = makeEl('div', 'yk-sp-checks');
+    const mkCheck = (text, checked) => {
+      const lbl = makeEl('label', 'yk-sp-check-label');
+      const cb = makeEl('input', 'yk-sp-cb');
+      cb.type = 'checkbox';
+      cb.checked = checked;
+      cb.addEventListener('change', persistSettingsAutoRunFromInputs);
+      lbl.appendChild(cb);
+      lbl.appendChild(makeEl('span', '', text));
+      return { lbl, cb };
+    };
+    const cStopErr = mkCheck('Stop on fill error', true);
+    const cAutoFinish = mkCheck('Auto-click Finish Test', false);
+    const cSkipUnsolv = mkCheck('Skip unsolvable tasks & warn at end', true);
+    arChecks.appendChild(cStopErr.lbl);
+    arChecks.appendChild(cAutoFinish.lbl);
+    arChecks.appendChild(cSkipUnsolv.lbl);
+    arCard.appendChild(arChecks);
+
+    // Solved memory row with inline confirmation
+    const memRow = makeEl('div', 'yk-sp-memory-row');
+    const spAutoRunMemorySummary = makeEl('span', 'yk-sp-memory-text', 'Remembered: 0 solved, 0 failed');
+    const spResetSolvedBtn = makeEl('button', 'yk-sp-subtle-btn danger-hover', 'Reset Solved');
+    spResetSolvedBtn.type = 'button';
+    spResetSolvedBtn.title = 'Clear remembered solved and failed tasks';
+    spResetSolvedBtn.addEventListener('click', () => {
+      settingsConfirmResetSolved = true;
+      syncResetSolvedConfirmUI();
+    });
+
+    const spResetSolvedConfirmWrap = makeEl('span', 'yk-sp-confirm-wrap yk-sp-hidden');
+    spResetSolvedConfirmWrap.appendChild(makeEl('span', 'yk-sp-confirm-label', 'Clear all?'));
+    const spResetSolvedConfirmYesBtn = makeEl('button', 'yk-sp-danger-btn', 'Yes');
+    spResetSolvedConfirmYesBtn.type = 'button';
+    spResetSolvedConfirmYesBtn.addEventListener('click', confirmClearSolvedMemory);
+    const spResetSolvedConfirmCancelBtn = makeEl('button', 'yk-sp-subtle-btn', 'Cancel');
+    spResetSolvedConfirmCancelBtn.type = 'button';
+    spResetSolvedConfirmCancelBtn.addEventListener('click', () => {
+      settingsConfirmResetSolved = false;
+      syncResetSolvedConfirmUI();
+    });
+    spResetSolvedConfirmWrap.appendChild(spResetSolvedConfirmYesBtn);
+    spResetSolvedConfirmWrap.appendChild(spResetSolvedConfirmCancelBtn);
+
+    memRow.appendChild(spAutoRunMemorySummary);
+    memRow.appendChild(spResetSolvedBtn);
+    memRow.appendChild(spResetSolvedConfirmWrap);
+    arCard.appendChild(memRow);
+    paneAutoRun.appendChild(arCard);
+
+    // ==================== TAB 3: BUDGET ====================
+    const paneBudget = makeEl('div', 'yk-sp-pane yk-sp-hidden');
+    const bCard = makeEl('div', 'yk-sp-card');
+
+    const bHeader = makeEl('div', 'yk-sp-section-header');
+    const bTitleGrp = makeEl('div', 'yk-sp-title-group');
+    bTitleGrp.appendChild(makeEl('h3', 'yk-sp-section-title', 'Budget'));
+    const spRemainingDisplay = makeEl('span', 'yk-sp-balance-inline', '$10.00 / $10.00');
+    bTitleGrp.appendChild(spRemainingDisplay);
+    const spResetSpentBtn = makeEl('button', 'yk-sp-text-danger-btn', 'Reset Spent');
+    spResetSpentBtn.type = 'button';
+    spResetSpentBtn.addEventListener('click', resetSettingsBudgetSpent);
+    bHeader.appendChild(bTitleGrp);
+    bHeader.appendChild(spResetSpentBtn);
+    bCard.appendChild(bHeader);
+
+    const spBudgetProgressBar = makeEl('div', 'yk-sp-progress-track');
+    spBudgetProgressBar.setAttribute('role', 'progressbar');
+    spBudgetProgressBar.setAttribute('aria-valuemin', '0');
+    spBudgetProgressBar.setAttribute('aria-valuemax', '100');
+    spBudgetProgressBar.setAttribute('aria-valuenow', '0');
+    const spBudgetProgressFill = makeEl('div', 'yk-sp-progress-fill');
+    spBudgetProgressBar.appendChild(spBudgetProgressFill);
+    bCard.appendChild(spBudgetProgressBar);
+
+    const statsRow = makeEl('div', 'yk-sp-stats-row');
+    const mkStat = (labelText, initVal) => {
+      const pill = makeEl('div', 'yk-sp-stat-pill');
+      pill.appendChild(makeEl('span', 'yk-sp-stat-label', labelText));
+      const val = makeEl('span', 'yk-sp-stat-value', initVal);
+      pill.appendChild(val);
+      return { pill, val };
+    };
+    const stSpent = mkStat('Total Spent', '$0.0000');
+    const stReqs = mkStat('Requests', '0');
+    const stLast = mkStat('Last Cost', '$0.0000');
+    statsRow.appendChild(stSpent.pill);
+    statsRow.appendChild(stReqs.pill);
+    statsRow.appendChild(stLast.pill);
+    bCard.appendChild(statsRow);
+
+    const bInputsRow = makeEl('div', 'yk-sp-budget-inputs');
+    const fRem = makeEl('div', 'yk-sp-compact-field');
+    fRem.appendChild(makeEl('label', '', 'Remaining ($)'));
+    const spRemainingBudgetInput = makeEl('input', '');
+    spRemainingBudgetInput.type = 'text';
+    spRemainingBudgetInput.inputMode = 'decimal';
+    spRemainingBudgetInput.value = '10.00';
+    spRemainingBudgetInput.placeholder = '10.00';
+    spRemainingBudgetInput.autocomplete = 'off';
+    spRemainingBudgetInput.spellcheck = false;
+    fRem.appendChild(spRemainingBudgetInput);
+
+    const fMaxB = makeEl('div', 'yk-sp-compact-field');
+    fMaxB.appendChild(makeEl('label', '', 'Max Budget ($)'));
+    const spTotalBudgetInput = makeEl('input', '');
+    spTotalBudgetInput.type = 'text';
+    spTotalBudgetInput.inputMode = 'decimal';
+    spTotalBudgetInput.value = '10.00';
+    spTotalBudgetInput.placeholder = '10.00';
+    spTotalBudgetInput.autocomplete = 'off';
+    spTotalBudgetInput.spellcheck = false;
+    fMaxB.appendChild(spTotalBudgetInput);
+
+    for (const inp of [spRemainingBudgetInput, spTotalBudgetInput]) {
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          void saveSettingsBudget();
+        }
+      });
+    }
+
+    const spSaveBudgetBtn = makeEl('button', 'yk-sp-primary-btn', 'Save');
+    spSaveBudgetBtn.type = 'button';
+    spSaveBudgetBtn.addEventListener('click', saveSettingsBudget);
+
+    bInputsRow.appendChild(fRem);
+    bInputsRow.appendChild(fMaxB);
+    bInputsRow.appendChild(spSaveBudgetBtn);
+    bCard.appendChild(bInputsRow);
+
+    const spBudgetErrorHint = makeEl('p', 'yk-sp-hint error yk-sp-hidden');
+    spBudgetErrorHint.setAttribute('role', 'alert');
+    bCard.appendChild(spBudgetErrorHint);
+    paneBudget.appendChild(bCard);
+
+    // ==================== TAB 4: LOGS ====================
+    const paneLogs = makeEl('div', 'yk-sp-pane yk-sp-hidden');
+    const lCard = makeEl('div', 'yk-sp-card');
+
+    const lHeader = makeEl('div', 'yk-sp-section-header');
+    const lTitleGrp = makeEl('div', 'yk-sp-title-group');
+    lTitleGrp.appendChild(makeEl('h3', 'yk-sp-section-title', 'Output & Logs'));
+    const spLogsCountBadge = makeEl('span', 'yk-sp-count-badge', '0');
+    lTitleGrp.appendChild(spLogsCountBadge);
+
+    const lToolbar = makeEl('div', 'yk-sp-toolbar');
+    const spCopyLogsBtn = makeEl('button', 'yk-sp-subtle-btn', 'Copy Logs');
+    spCopyLogsBtn.type = 'button';
+    spCopyLogsBtn.addEventListener('click', copySettingsLogs);
+    const spClearLogsBtn = makeEl('button', 'yk-sp-subtle-btn danger-hover', 'Clear');
+    spClearLogsBtn.type = 'button';
+    spClearLogsBtn.addEventListener('click', async () => {
+      expandedSettingsLogIds.clear();
+      try {
+        await sendRuntimeMessage({ type: 'CLEAR_LOGS' });
+        showSettingsStatus('Logs cleared');
+      } catch (err) {
+        showSettingsStatus(err?.message || 'Clear failed', 'error');
+      }
+    });
+    lToolbar.appendChild(spCopyLogsBtn);
+    lToolbar.appendChild(spClearLogsBtn);
+    lHeader.appendChild(lTitleGrp);
+    lHeader.appendChild(lToolbar);
+    lCard.appendChild(lHeader);
+
+    const spLogsConsole = makeEl('div', 'yk-sp-logs-console');
+    spLogsConsole.setAttribute('role', 'log');
+    spLogsConsole.setAttribute('aria-live', 'polite');
+    lCard.appendChild(spLogsConsole);
+    paneLogs.appendChild(lCard);
+
+    body.appendChild(paneProviders);
+    body.appendChild(paneAutoRun);
+    body.appendChild(paneBudget);
+    body.appendChild(paneLogs);
+
+    panel.appendChild(header);
+    panel.appendChild(tabsBar);
+    panel.appendChild(body);
+    shadow.appendChild(panel);
+
+    window.addEventListener('resize', clampSettingsPanelPosition);
+
+    ui.settingsPanel = panel;
+    ui.settingsHeader = header;
+    ui.settingsHeaderDot = headerDot;
+    ui.settingsHeaderActive = headerActiveText;
+    ui.settingsStatusMsg = statusMsg;
+    ui.settingsCloseBtn = closeBtn;
+    ui.settingsTabBtns = tabBtns;
+    ui.settingsTabPanes = {
+      providers: paneProviders,
+      autorun: paneAutoRun,
+      budget: paneBudget,
+      logs: paneLogs,
+    };
+    ui.spActiveDot = spActiveDot;
+    ui.spActiveLabel = spActiveLabel;
+    ui.spNextProviderBtn = spNextProviderBtn;
+    ui.spProvidersCountBadge = spProvidersCountBadge;
+    ui.spLockAutoSwitchCb = spLockAutoSwitchCb;
+    ui.spLockAutoSwitchPill = spLockAutoSwitchPill;
+    ui.spEnableAllBtn = spEnableAllBtn;
+    ui.spResetStatusesBtn = spResetStatusesBtn;
+    ui.spAddProviderBtn = spAddProviderBtn;
+    ui.spProvidersListView = spProvidersListView;
+    ui.spProvidersList = spProvidersList;
+    ui.spProvidersEmptyState = spProvidersEmptyState;
+    ui.spProviderForm = spProviderForm;
+    ui.spProviderFormTitle = spProviderFormTitle;
+    ui.spCancelProviderTopBtn = spCancelProviderTopBtn;
+    ui.spCancelProviderBtn = spCancelProviderBtn;
+    ui.spSaveProviderBtn = spSaveProviderBtn;
+    ui.spFormProviderType = spFormProviderType;
+    ui.spFormProviderName = spFormProviderName;
+    ui.spFormApiKey = spFormApiKey;
+    ui.spProviderKeyHint = spProviderKeyHint;
+    ui.spProviderKeyLink = spProviderKeyLink;
+    ui.spToggleFormKeyBtn = spToggleFormKeyBtn;
+    ui.spFormBaseUrl = spFormBaseUrl;
+    ui.spFormBaseUrlInputWrap = spFormBaseUrlInputWrap;
+    ui.spFormBaseUrlCollapsedHint = spFormBaseUrlCollapsedHint;
+    ui.spFormBaseUrlPreview = spFormBaseUrlPreview;
+    ui.spExpandBaseUrlBtn = spExpandBaseUrlBtn;
+    ui.spToggleBaseUrlBtn = spToggleBaseUrlBtn;
+    ui.spFormModelSelect = spFormModelSelect;
+    ui.spFormSelectedModelPreview = spFormSelectedModelPreview;
+    ui.spFormFetchModelsBtn = spFormFetchModelsBtn;
+    ui.spFormCustomModelInput = spFormCustomModelInput;
+    ui.spFormFetchStatus = spFormFetchStatus;
+    ui.spFormReasoningLevel = spFormReasoningLevel;
+    ui.spFormSupportsVision = spFormSupportsVision;
+    ui.spFormInputPrice = spFormInputPrice;
+    ui.spFormOutputPrice = spFormOutputPrice;
+    ui.spFormErrorHint = spFormErrorHint;
+    ui.spAutoRunToggleBtn = spAutoRunToggleBtn;
+    ui.spAutoRunStatusBadge = spAutoRunStatusBadge;
+    ui.spAutoRunMinSec = fMin.inp;
+    ui.spAutoRunMaxSec = fMax.inp;
+    ui.spAutoRunMaxPerMin = fRpm.inp;
+    ui.spAutoRunMaxApiRetryRounds = fRounds.inp;
+    ui.spAutoRunBaseRetryDelaySec = fFirstW.inp;
+    ui.spAutoRunMaxRetryDelaySec = fMaxW.inp;
+    ui.spAutoRunRetrySchedulePreview = spAutoRunRetrySchedulePreview;
+    ui.spAutoRunStopOnFillError = cStopErr.cb;
+    ui.spAutoRunAutoFinishTest = cAutoFinish.cb;
+    ui.spAutoRunSkipUnsolvableTasks = cSkipUnsolv.cb;
+    ui.spAutoRunMemorySummary = spAutoRunMemorySummary;
+    ui.spResetSolvedBtn = spResetSolvedBtn;
+    ui.spResetSolvedConfirmWrap = spResetSolvedConfirmWrap;
+    ui.spResetSolvedConfirmYesBtn = spResetSolvedConfirmYesBtn;
+    ui.spResetSolvedConfirmCancelBtn = spResetSolvedConfirmCancelBtn;
+    ui.spRemainingDisplay = spRemainingDisplay;
+    ui.spResetSpentBtn = spResetSpentBtn;
+    ui.spBudgetProgressBar = spBudgetProgressBar;
+    ui.spBudgetProgressFill = spBudgetProgressFill;
+    ui.spTotalSpentDisplay = stSpent.val;
+    ui.spRequestCountDisplay = stReqs.val;
+    ui.spLastCostDisplay = stLast.val;
+    ui.spRemainingBudgetInput = spRemainingBudgetInput;
+    ui.spTotalBudgetInput = spTotalBudgetInput;
+    ui.spSaveBudgetBtn = spSaveBudgetBtn;
+    ui.spBudgetErrorHint = spBudgetErrorHint;
+    ui.spLogsCountBadge = spLogsCountBadge;
+    ui.spCopyLogsBtn = spCopyLogsBtn;
+    ui.spClearLogsBtn = spClearLogsBtn;
+    ui.spLogsConsole = spLogsConsole;
+  }
+
+  // ---------------------------------------------------------------------------
   // Shadow DOM Mount
   // ---------------------------------------------------------------------------
 
@@ -2336,6 +6532,58 @@
     toast.appendChild(toastCloseBtn);
     stack.appendChild(toast);
 
+    // 2b. Prominent UPPERCASE Alert Banner (no auto-dismiss)
+    const alertBanner = document.createElement('section');
+    alertBanner.className = 'yk-alert-banner hidden';
+    alertBanner.setAttribute('role', 'alert');
+    alertBanner.setAttribute('aria-live', 'assertive');
+
+    const alertHeadline = document.createElement('div');
+    alertHeadline.className = 'yk-alert-headline';
+
+    const alertReason = document.createElement('div');
+    alertReason.className = 'yk-alert-reason';
+
+    const alertDiag = document.createElement('div');
+    alertDiag.className = 'yk-alert-diag hidden';
+
+    const alertActions = document.createElement('div');
+    alertActions.className = 'yk-alert-actions';
+
+    const alertOpenNoteBtn = document.createElement('button');
+    alertOpenNoteBtn.type = 'button';
+    alertOpenNoteBtn.className = 'yk-alert-btn primary';
+    alertOpenNoteBtn.textContent = 'Открыть Note';
+    alertOpenNoteBtn.addEventListener('click', () => {
+      openCardOnTab('answer');
+    });
+
+    const alertStopBtn = document.createElement('button');
+    alertStopBtn.type = 'button';
+    alertStopBtn.className = 'yk-alert-btn danger hidden';
+    alertStopBtn.textContent = 'Стоп Auto-Run';
+    alertStopBtn.addEventListener('click', () => {
+      stopAutoRunFromContent('Stopped by user from alert banner');
+    });
+
+    const alertCloseBtn = document.createElement('button');
+    alertCloseBtn.type = 'button';
+    alertCloseBtn.className = 'yk-alert-btn';
+    alertCloseBtn.textContent = 'Закрыть';
+    alertCloseBtn.addEventListener('click', () => {
+      hideAlertBanner();
+    });
+
+    alertActions.appendChild(alertOpenNoteBtn);
+    alertActions.appendChild(alertStopBtn);
+    alertActions.appendChild(alertCloseBtn);
+
+    alertBanner.appendChild(alertHeadline);
+    alertBanner.appendChild(alertReason);
+    alertBanner.appendChild(alertDiag);
+    alertBanner.appendChild(alertActions);
+    stack.appendChild(alertBanner);
+
     // 3. Compact pill bar
     const pill = document.createElement('div');
     pill.className = 'yk-pill';
@@ -2409,6 +6657,18 @@
       runAutoFill();
     });
 
+    // Compact On-Page Settings toggle button right next to Auto-Fill
+    const settingsToggleBtn = document.createElement('button');
+    settingsToggleBtn.type = 'button';
+    settingsToggleBtn.className = 'yk-settings-btn';
+    settingsToggleBtn.title = 'Settings (Providers, Auto-Run, Budget, Logs)';
+    settingsToggleBtn.setAttribute('aria-label', 'Settings (Providers, Auto-Run, Budget, Logs)');
+    settingsToggleBtn.setAttribute('aria-expanded', 'false');
+    settingsToggleBtn.appendChild(createGearIcon(14));
+    settingsToggleBtn.addEventListener('click', () => {
+      setSettingsOpen(!isSettingsOpen);
+    });
+
     // Multi-page Auto-Run toggle button + live progress pill
     const autoRunBtn = document.createElement('button');
     autoRunBtn.type = 'button';
@@ -2470,6 +6730,7 @@
     pill.appendChild(statusPill);
     pill.appendChild(providerGroup);
     pill.appendChild(triggerBtn);
+    pill.appendChild(settingsToggleBtn);
     pill.appendChild(autoRunBtn);
     pill.appendChild(autoRunPill);
     pill.appendChild(budgetBadge);
@@ -2478,6 +6739,7 @@
     stack.appendChild(pill);
 
     shadow.appendChild(stack);
+    mountSettingsPanel(shadow);
     (document.body || document.documentElement).appendChild(host);
 
     ui.host = host;
@@ -2485,6 +6747,7 @@
     ui.triggerBtn = triggerBtn;
     ui.iconWrap = iconWrap;
     ui.btnLabel = btnLabel;
+    ui.settingsToggleBtn = settingsToggleBtn;
     ui.autoRunBtn = autoRunBtn;
     ui.autoRunPill = autoRunPill;
     ui.budgetBadge = budgetBadge;
@@ -2501,6 +6764,13 @@
     ui.toastMsg = toastMsg;
     ui.toastActionBtn = toastActionBtn;
     ui.toastCloseBtn = toastCloseBtn;
+    ui.alertBanner = alertBanner;
+    ui.alertHeadline = alertHeadline;
+    ui.alertReason = alertReason;
+    ui.alertDiag = alertDiag;
+    ui.alertOpenNoteBtn = alertOpenNoteBtn;
+    ui.alertStopBtn = alertStopBtn;
+    ui.alertCloseBtn = alertCloseBtn;
     ui.card = card;
     ui.cardTitle = cardTitle;
     ui.cardCloseBtn = cardCloseBtn;
@@ -2545,6 +6815,514 @@
     return sendRuntimeMessage({ type: 'RUN_ANALYSIS', payload });
   }
 
+  async function logToBackground(level, message, details = '') {
+    try {
+      await sendRuntimeMessage({
+        type: 'APPEND_LOG',
+        level,
+        message: String(message || ''),
+        details: String(details || ''),
+      });
+    } catch {
+      // Ignore background logging failures
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Canonical Task Keys & Persistent Per-Test Solved/Failed Memory
+  // ---------------------------------------------------------------------------
+
+  function getTestAndTaskKeys(urlStr = window.location.href) {
+    let parsed;
+    try {
+      parsed = new URL(String(urlStr || window.location.href), window.location.href);
+    } catch {
+      const safeRaw = String(urlStr || window.location.pathname || '/').trim() || '/';
+      return {
+        testKey: `path:${safeRaw}`,
+        taskKey: `path:${safeRaw}:url:${safeRaw}?`,
+        exercisePosition: '',
+      };
+    }
+
+    const sp = parsed.searchParams;
+    const pathname = parsed.pathname || '/';
+
+    const testResultId = (sp.get('testResultId') || '').trim();
+    const tvMatch = pathname.match(/\/tv-([^/]+)/i);
+    const workId = (sp.get('testWorkId') || sp.get('workId') || '').trim();
+
+    let testKey;
+    if (testResultId) {
+      testKey = `test:${testResultId}`;
+    } else if (tvMatch && tvMatch[1]) {
+      testKey = `tv:${tvMatch[1]}`;
+    } else if (workId) {
+      testKey = `work:${workId}`;
+    } else {
+      testKey = `path:${pathname.replace(/\/te\/?$/i, '')}`;
+    }
+
+    const exercisePosition = (sp.get('exercisePosition') || '').trim();
+    const explicitTaskId = (
+      sp.get('taskId') ||
+      sp.get('itemId') ||
+      sp.get('exerciseId') ||
+      ''
+    ).trim();
+
+    let taskKey;
+    if (exercisePosition) {
+      taskKey = `${testKey}:pos:${exercisePosition}`;
+    } else if (explicitTaskId) {
+      taskKey = `${testKey}:id:${explicitTaskId}`;
+    } else {
+      const remainingEntries = [];
+      for (const [k, v] of sp.entries()) {
+        if (VOLATILE_TASK_QUERY_PARAMS.has(k.toLowerCase())) {
+          continue;
+        }
+        remainingEntries.push([k, v]);
+      }
+      remainingEntries.sort((a, b) =>
+        a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])
+      );
+      const sortedQuery = remainingEntries
+        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+        .join('&');
+      taskKey = `${testKey}:url:${pathname}?${sortedQuery}`;
+    }
+
+    return { testKey, taskKey, exercisePosition };
+  }
+
+  function extractDomTaskPos(fallbackExPos = '') {
+    const itemPosEl = document.getElementById('itempos');
+    if (itemPosEl) {
+      const cleaned = normalizeControlText(itemPosEl.textContent || '')
+        .replace(/^№\s*/i, '')
+        .replace(/[.:]+$/, '')
+        .trim();
+      if (cleaned) return cleaned;
+    }
+    const currentNavItem = document.querySelector('.test-ex-nav-v2__item.is-current');
+    if (currentNavItem) {
+      const link = currentNavItem.querySelector('a.test-ex-nav-v2__link') || currentNavItem;
+      const cleaned = normalizeControlText(link.textContent || '')
+        .replace(/^№\s*/i, '')
+        .replace(/[.:]+$/, '')
+        .trim();
+      if (cleaned) return cleaned;
+    }
+    return String(fallbackExPos || '').trim();
+  }
+
+  function extractDomTaskTitle() {
+    const titleEl = document.getElementById('itemtitle');
+    if (titleEl) {
+      const text = normalizeControlText(titleEl.textContent || '');
+      if (text) return text;
+    }
+    return normalizeControlText(document.title || '');
+  }
+
+  function getCurrentTaskMeta(urlStr = window.location.href) {
+    const keys = getTestAndTaskKeys(urlStr);
+    const pos = extractDomTaskPos(keys.exercisePosition);
+    const title = extractDomTaskTitle();
+    return {
+      testKey: keys.testKey,
+      taskKey: keys.taskKey,
+      exercisePosition: keys.exercisePosition,
+      pos,
+      title,
+    };
+  }
+
+  function pruneLocalSolvedMemoryMap(rawMap, now = Date.now()) {
+    const src = rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap) ? rawMap : {};
+    const out = {};
+    for (const [tKey, entry] of Object.entries(src)) {
+      if (!tKey || !entry || typeof entry !== 'object') continue;
+      const updatedAt = Number(entry.updatedAt) || 0;
+      if (updatedAt > 0 && now - updatedAt > SOLVED_TASKS_TTL_MS) continue;
+      out[tKey] = {
+        solved: entry.solved && typeof entry.solved === 'object' ? { ...entry.solved } : {},
+        failed: entry.failed && typeof entry.failed === 'object' ? { ...entry.failed } : {},
+        updatedAt: updatedAt || now,
+      };
+    }
+    return out;
+  }
+
+  async function readAllSolvedMemory() {
+    try {
+      const res = await sendRuntimeMessage({ type: 'GET_SOLVED_MEMORY' });
+      if (res && res.ok && res.allMemory && typeof res.allMemory === 'object') {
+        return res.allMemory;
+      }
+    } catch {
+      // Fall back to direct chrome.storage.local read
+    }
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        const stored = (await chrome.storage.local.get([SOLVED_TASKS_STORAGE_KEY])) || {};
+        return pruneLocalSolvedMemoryMap(stored[SOLVED_TASKS_STORAGE_KEY]);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return {};
+  }
+
+  async function recordSolvedTask(meta, via = 'autorun_submit') {
+    if (!meta || !meta.testKey || !meta.taskKey) return;
+    try {
+      await sendRuntimeMessage({
+        type: 'RECORD_SOLVED_TASK',
+        testKey: meta.testKey,
+        taskKey: meta.taskKey,
+        pos: meta.pos || '',
+        title: meta.title || '',
+        via,
+      });
+      return;
+    } catch {
+      // Fallback to direct storage update
+    }
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        const now = Date.now();
+        const stored = (await chrome.storage.local.get([SOLVED_TASKS_STORAGE_KEY])) || {};
+        const map = pruneLocalSolvedMemoryMap(stored[SOLVED_TASKS_STORAGE_KEY], now);
+        if (!map[meta.testKey]) {
+          map[meta.testKey] = { solved: {}, failed: {}, updatedAt: now };
+        }
+        map[meta.testKey].solved[meta.taskKey] = {
+          pos: String(meta.pos || ''),
+          title: String(meta.title || '').slice(0, 200),
+          solvedAt: now,
+          via,
+        };
+        if (map[meta.testKey].failed && map[meta.testKey].failed[meta.taskKey]) {
+          delete map[meta.testKey].failed[meta.taskKey];
+        }
+        map[meta.testKey].updatedAt = now;
+        await chrome.storage.local.set({ [SOLVED_TASKS_STORAGE_KEY]: map });
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  async function recordFailedTaskMemory(meta, reasonCode, message) {
+    if (!meta || !meta.testKey || !meta.taskKey) return;
+    try {
+      await sendRuntimeMessage({
+        type: 'RECORD_FAILED_TASK',
+        testKey: meta.testKey,
+        taskKey: meta.taskKey,
+        pos: meta.pos || '',
+        title: meta.title || '',
+        reasonCode,
+        message: String(message || ''),
+      });
+      return;
+    } catch {
+      // Fallback to direct storage update
+    }
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+        const now = Date.now();
+        const stored = (await chrome.storage.local.get([SOLVED_TASKS_STORAGE_KEY])) || {};
+        const map = pruneLocalSolvedMemoryMap(stored[SOLVED_TASKS_STORAGE_KEY], now);
+        if (!map[meta.testKey]) {
+          map[meta.testKey] = { solved: {}, failed: {}, updatedAt: now };
+        }
+        map[meta.testKey].failed[meta.taskKey] = {
+          pos: String(meta.pos || ''),
+          title: String(meta.title || '').slice(0, 200),
+          reasonCode: String(reasonCode || 'EXTRACTION_FAILED'),
+          message: String(message || '').slice(0, 500),
+          failedAt: now,
+        };
+        map[meta.testKey].updatedAt = now;
+        await chrome.storage.local.set({ [SOLVED_TASKS_STORAGE_KEY]: map });
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  async function syncDomAnsweredTasks(navBar) {
+    if (!navBar) return;
+    const answeredItems = Array.from(
+      navBar.querySelectorAll('.test-ex-nav-v2__item.is-answered')
+    );
+    if (answeredItems.length === 0) return;
+
+    const toSync = [];
+    let primaryTestKey = '';
+    for (const item of answeredItems) {
+      const link = item.querySelector('a.test-ex-nav-v2__link');
+      const posText = normalizeControlText((link || item).textContent || '')
+        .replace(/^№\s*/i, '')
+        .replace(/[.:]+$/, '')
+        .trim();
+
+      let href = '';
+      if (link && link.getAttribute('href') && !/^#|^javascript:/i.test(link.getAttribute('href').trim())) {
+        href = link.href;
+      } else if (item.classList.contains('is-current')) {
+        href = window.location.href;
+      }
+      if (!href) continue;
+
+      const keys = getTestAndTaskKeys(href);
+      if (!primaryTestKey) primaryTestKey = keys.testKey;
+      toSync.push({
+        testKey: keys.testKey,
+        taskKey: keys.taskKey,
+        pos: posText || keys.exercisePosition || '',
+        title: item.classList.contains('is-current') ? extractDomTaskTitle() : '',
+        via: 'dom_is_answered',
+      });
+    }
+
+    if (toSync.length === 0) return;
+    try {
+      await sendRuntimeMessage({
+        type: 'SYNC_SOLVED_TASKS',
+        testKey: primaryTestKey,
+        items: toSync,
+      });
+    } catch {
+      for (const item of toSync) {
+        await recordSolvedTask(item, 'dom_is_answered');
+      }
+    }
+  }
+
+  function createMemoryLookup(allMemory, autoRunState) {
+    const map = allMemory && typeof allMemory === 'object' ? allMemory : {};
+    const sessionStartedAt = Number(autoRunState && autoRunState.startedAt) || 0;
+    const sessionFailedSet = new Set(
+      Array.isArray(autoRunState && autoRunState.failedTaskList)
+        ? autoRunState.failedTaskList.map((f) => f && f.taskKey).filter(Boolean)
+        : []
+    );
+
+    return {
+      isSolved(testKey, taskKey) {
+        if (!testKey || !taskKey) return false;
+        const entry = map[testKey];
+        return Boolean(entry && entry.solved && entry.solved[taskKey]);
+      },
+      isSessionFailed(testKey, taskKey) {
+        if (!taskKey) return false;
+        if (sessionFailedSet.has(taskKey)) return true;
+        if (!testKey) return false;
+        const entry = map[testKey];
+        const rec = entry && entry.failed ? entry.failed[taskKey] : null;
+        if (!rec) return false;
+        // Skip failed tasks recorded during the current Auto-Run session
+        return sessionStartedAt > 0 && Number(rec.failedAt) >= sessionStartedAt;
+      },
+      isDoneOrSessionFailed(urlStr) {
+        const keys = getTestAndTaskKeys(urlStr);
+        return (
+          this.isSolved(keys.testKey, keys.taskKey) ||
+          this.isSessionFailed(keys.testKey, keys.taskKey)
+        );
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Smart Failure Classification & Prominent UPPERCASE Alert Reporting
+  // ---------------------------------------------------------------------------
+
+  const FAILURE_REASON_UPPER = Object.freeze({
+    ALREADY_ANSWERED: 'ЗАДАНИЕ УЖЕ РЕШЕНО (ТОЛЬКО ЧТЕНИЕ)',
+    NO_SUPPORTED_FIELDS: 'НЕ НАЙДЕНЫ ПОДДЕРЖИВАЕМЫЕ ПОЛЯ ДЛЯ ЗАПОЛНЕНИЯ',
+    IMAGES_MISSING: 'НЕ УДАЛОСЬ ЗАГРУЗИТЬ ОБЯЗАТЕЛЬНЫЕ ИЗОБРАЖЕНИЯ ИЛИ ГРАФИКИ',
+    LLM_COULD_NOT_SOLVE: 'МОДЕЛЬ НЕ СМОГЛА РЕШИТЬ ЗАДАНИЕ (ПУСТОЙ ОТВЕТ ИЛИ НЕ ХВАТАЕТ ДАННЫХ)',
+    FILL_FAILED: 'НЕ УДАЛОСЬ ЗАПОЛНИТЬ ОДНО ИЛИ НЕСКОЛЬКО ПОЛЕЙ',
+    EXTRACTION_FAILED: 'ОШИБКА ИЗВЛЕЧЕНИЯ ЗАДАНИЯ (#taskhtml ОТСУТСТВУЕТ ИЛИ СБОЙ DOM)',
+  });
+
+  const FAILURE_SHORT_UPPER = Object.freeze({
+    ALREADY_ANSWERED: 'УЖЕ РЕШЕНО',
+    NO_SUPPORTED_FIELDS: 'НЕ НАЙДЕНЫ ПОЛЯ',
+    IMAGES_MISSING: 'НЕ ЗАГРУЖЕНЫ ИЗОБРАЖЕНИЯ',
+    LLM_COULD_NOT_SOLVE: 'МОДЕЛЬ НЕ РЕШИЛА',
+    FILL_FAILED: 'ОШИБКА ЗАПОЛНЕНИЯ',
+    EXTRACTION_FAILED: 'ОШИБКА ИЗВЛЕЧЕНИЯ',
+  });
+
+  const CANNOT_SOLVE_EXPLANATION_REGEX =
+    /не\s+могу\s+решить|невозможно\s+решить|недостаточно\s+данных|нет\s+изображен|отсутствует\s+(?:график|изображение|рисунок|чертеж|чертёж)|cannot\s+solve|unable\s+to\s+solve|not\s+enough\s+information|missing\s+(?:image|graph|diagram|data)/i;
+
+  function formatTaskDiagnosticsSummary(diag, extraLines = []) {
+    const parts = [];
+    if (diag && typeof diag === 'object') {
+      parts.push(
+        `container=${diag.hasTaskContainer ? 'yes' : 'no'}`,
+        `submitBtn=${diag.hasSubmitButton ? 'yes' : 'no'}`,
+        `rawInputs=${Number(diag.rawInputCount) || 0}`,
+        `rawSelects=${Number(diag.rawSelectCount) || 0}`,
+        `rawTextareas=${Number(diag.rawTextareaCount) || 0}`,
+        `contentEditable=${Number(diag.rawContentEditableCount) || 0}`,
+        `mathJaxInputs=${Number(diag.mathJaxInputCount) || 0}`,
+        `mathJaxSelects=${Number(diag.mathJaxSelectCount) || 0}`,
+        `dragDrop=${diag.hasDragDrop ? 'yes' : 'no'}`,
+        `iframes=${Number(diag.iframeCount) || 0}`,
+        `canvases=${Number(diag.canvasCount) || 0}`,
+        `inlineSvgs=${Number(diag.inlineSvgCount) || 0}`,
+        `images=${Number(diag.imageCount) || 0}`
+      );
+    }
+    const lines = [];
+    if (parts.length > 0) {
+      lines.push(`DOM: ${parts.join(', ')}`);
+    }
+    for (const extra of extraLines) {
+      if (extra && String(extra).trim()) {
+        lines.push(String(extra).trim());
+      }
+    }
+    return lines.join('\n');
+  }
+
+  function buildTaskFailureHeadline(taskMeta) {
+    const pos = taskMeta && taskMeta.pos ? String(taskMeta.pos).trim() : '';
+    const rawTitle = taskMeta && taskMeta.title ? String(taskMeta.title).trim() : '';
+    const shortTitle =
+      rawTitle.length > 48 ? `${rawTitle.slice(0, 45).trim()}...` : rawTitle;
+    const numPart = pos ? ` №${pos}` : '';
+    const titlePart = shortTitle ? ` («${shortTitle}»)` : '';
+    return `ВНИМАНИЕ: НЕ УДАЛОСЬ РЕШИТЬ ЗАДАНИЕ${numPart}${titlePart}`.toUpperCase();
+  }
+
+  function buildNoFieldsReasonDetail(diag) {
+    const hints = [];
+    if (diag) {
+      if (diag.iframeCount > 0) hints.push(`IFRAME: ${diag.iframeCount}`);
+      if (diag.canvasCount > 0) hints.push(`CANVAS: ${diag.canvasCount}`);
+      if (diag.inlineSvgCount > 0) hints.push(`SVG: ${diag.inlineSvgCount}`);
+      if (diag.mathJaxSelectCount > 0) hints.push(`MATHJAX SELECT: ${diag.mathJaxSelectCount}`);
+      if (diag.mathJaxInputCount > 0) hints.push(`MATHJAX INPUT: ${diag.mathJaxInputCount}`);
+      if (diag.rawInputCount > 0) hints.push(`RAW INPUT: ${diag.rawInputCount}`);
+      if (diag.rawSelectCount > 0) hints.push(`RAW SELECT: ${diag.rawSelectCount}`);
+      if (diag.rawContentEditableCount > 0) hints.push(`CONTENTEDITABLE: ${diag.rawContentEditableCount}`);
+    }
+    return hints.length > 0
+      ? `${FAILURE_REASON_UPPER.NO_SUPPORTED_FIELDS} (ОБНАРУЖЕНО: ${hints.join(', ')})`
+      : FAILURE_REASON_UPPER.NO_SUPPORTED_FIELDS;
+  }
+
+  function detectLlmCouldNotSolve(data, imageStats) {
+    const answers = Array.isArray(data?.answers) ? data.answers : [];
+    const dragActions = Array.isArray(data?.dragActions) ? data.dragActions : [];
+    const reorderActions = Array.isArray(data?.reorderActions) ? data.reorderActions : [];
+    const totalActions = answers.length + dragActions.length + reorderActions.length;
+    const explanation = typeof data?.explanation === 'string' ? data.explanation.trim() : '';
+    const failedImages = Number(imageStats?.failed) || 0;
+
+    if (totalActions === 0) {
+      return failedImages > 0 ? 'IMAGES_MISSING' : 'LLM_COULD_NOT_SOLVE';
+    }
+    if (explanation && CANNOT_SOLVE_EXPLANATION_REGEX.test(explanation)) {
+      const allEmptyValues =
+        dragActions.length === 0 &&
+        reorderActions.length === 0 &&
+        answers.every((a) => !a || (a.action === 'fill' && (!a.value || !String(a.value).trim())));
+      if (allEmptyValues) {
+        return failedImages > 0 ? 'IMAGES_MISSING' : 'LLM_COULD_NOT_SOLVE';
+      }
+    }
+    return null;
+  }
+
+  async function reportClassifiedTaskFailure({
+    reasonCode,
+    taskMeta,
+    diagnostics = null,
+    extraDiagLines = [],
+    explanation = '',
+    providerName = '',
+    model = '',
+    answers = [],
+    dragActions = [],
+    reorderActions = [],
+    failedFields = [],
+    filledCount = null,
+    totalCount = null,
+    imageStats = null,
+    routeMeta = null,
+    variant = 'error',
+  }) {
+    const meta = taskMeta || getCurrentTaskMeta();
+    const headline = buildTaskFailureHeadline(meta);
+    const reasonText =
+      reasonCode === 'NO_SUPPORTED_FIELDS'
+        ? buildNoFieldsReasonDetail(diagnostics)
+        : FAILURE_REASON_UPPER[reasonCode] || String(reasonCode || 'НЕИЗВЕСТНАЯ ОШИБКА').toUpperCase();
+    const reasonLine = `ПРИЧИНА: ${reasonText}`.toUpperCase();
+    const diagText = formatTaskDiagnosticsSummary(diagnostics, extraDiagLines);
+    const fullUpperAlert = `${headline}\n${reasonLine}`;
+
+    showAlertBanner({
+      headline,
+      reasonLine,
+      diagnostics: diagText,
+      variant,
+    });
+    setLogIndicator('error');
+
+    const notePayload = {
+      ts: Date.now(),
+      url: window.location.href,
+      ok: false,
+      providerName: providerName || '',
+      model: model || '',
+      explanation: explanation || '',
+      answers: Array.isArray(answers) ? answers : [],
+      dragActions: Array.isArray(dragActions) ? dragActions : [],
+      reorderActions: Array.isArray(reorderActions) ? reorderActions : [],
+      failedFields: Array.isArray(failedFields) ? failedFields : [],
+      filledCount,
+      totalCount,
+      imageStats: normalizeImageStats(imageStats),
+      routeMeta: routeMeta || null,
+      error: diagText ? `${fullUpperAlert}\n${diagText}` : fullUpperAlert,
+    };
+
+    await persistAnswerNote(notePayload);
+    renderDetailsCard(notePayload);
+    await logToBackground('error', fullUpperAlert, diagText);
+
+    return {
+      headline,
+      reasonText,
+      reasonLine,
+      diagText,
+      fullUpperAlert,
+    };
+  }
+
+  function buildPartialFinishSummary(failedTaskList) {
+    const items = (Array.isArray(failedTaskList) ? failedTaskList : []).map((item) => {
+      const posLabel = item && item.pos ? `№${item.pos}` : '№?';
+      const shortReason =
+        (item && item.reasonCode && FAILURE_SHORT_UPPER[item.reasonCode]) ||
+        (item && item.reasonCode) ||
+        'ОШИБКА';
+      return `${posLabel} (${shortReason})`;
+    });
+    return `ТЕСТ ЗАВЕРШЁН ЧАСТИЧНО — НЕ РЕШЕНЫ ЗАДАНИЯ: ${items.join(', ')}. ТЕСТ НЕ ОТПРАВЛЕН НА ПРОВЕРКУ!`.toUpperCase();
+  }
+
   async function handleSwitchProviderClick() {
     if (isSwitchingProvider) return;
     isSwitchingProvider = true;
@@ -2569,6 +7347,7 @@
         renderProviderChip({
           profiles: nextProfiles.length > 0 ? nextProfiles : [profile],
           activeProfileId: response.activeProfileId || profile.id,
+          disableAutoSwitch: currentProfilesStore.disableAutoSwitch === true,
         });
         showToast(`Switched to ${profile.name} (${profile.model})`, 'info', {
           autoHideMs: 3200,
@@ -2593,7 +7372,7 @@
   // Orchestration Flow
   // ---------------------------------------------------------------------------
 
-  async function executeAutoFillPipeline() {
+  async function executeAutoFillPipeline({ isAutoRun = false, preExtractedPayload = null } = {}) {
     if (isProcessing) {
       return { ok: false, busy: true, error: 'Auto-Fill is already running.' };
     }
@@ -2604,26 +7383,62 @@
     if (!extractor || typeof extractor.extractTaskContext !== 'function') {
       const msg = 'Extractor script is missing. Please reload the page.';
       showErrorToast(msg);
-      return { ok: false, error: msg };
+      return { ok: false, reasonCode: 'EXTRACTION_FAILED', error: msg };
     }
     if (!filler || typeof filler.applyAnswers !== 'function') {
       const msg = 'Filler script is missing. Please reload the page.';
       showErrorToast(msg);
-      return { ok: false, error: msg };
+      return { ok: false, reasonCode: 'EXTRACTION_FAILED', error: msg };
     }
+
+    const taskMeta = getCurrentTaskMeta();
 
     hideToast();
     hideStatusPill();
+    if (!isAutoRun) {
+      hideAlertBanner();
+    }
     setLogIndicator('');
     setProcessingState(true);
 
     try {
-      // 1. Extract task context from the active DOM container
-      const payload = await extractor.extractTaskContext();
+      // 1. Extract task context from the active DOM container (or reuse pre-extracted payload)
+      const payload = preExtractedPayload || (await extractor.extractTaskContext());
+      const diag = (payload && payload.taskDiagnostics) || null;
+
+      if (diag && diag.isAlreadyAnsweredDom) {
+        setStatusPill('Задание уже решено (только чтение)', 'info', false);
+        if (!isAutoRun) {
+          showToast('Задание уже решено (только чтение).', 'info', { autoHideMs: 4000 });
+        }
+        return {
+          ok: false,
+          reasonCode: 'ALREADY_ANSWERED',
+          alreadyAnswered: true,
+          diagnostics: diag,
+          payload,
+          error: FAILURE_REASON_UPPER.ALREADY_ANSWERED,
+        };
+      }
 
       if (!payload || !payload.containerFound) {
-        setStatusPill('No task detected on this page', 'info', false);
-        return { ok: false, noTask: true, error: 'No task detected on this page' };
+        setStatusPill('Не найден контейнер задания', 'warning', true);
+        const reported = await reportClassifiedTaskFailure({
+          reasonCode: 'EXTRACTION_FAILED',
+          taskMeta,
+          diagnostics: diag,
+          extraDiagLines: ['#taskhtml / task container not found on this page.'],
+          variant: 'warning',
+        });
+        return {
+          ok: false,
+          noTask: true,
+          reasonCode: 'EXTRACTION_FAILED',
+          diagnostics: diag,
+          diagnosticsText: reported.diagText,
+          error: reported.reasonText,
+          payload,
+        };
       }
 
       const fieldsCount = Array.isArray(payload.fields) ? payload.fields.length : 0;
@@ -2631,8 +7446,22 @@
       const dropCount = Array.isArray(payload.dropZones) ? payload.dropZones.length : 0;
 
       if (fieldsCount === 0 && dragCount === 0 && dropCount === 0) {
-        setStatusPill('No fillable fields found', 'info', false);
-        return { ok: false, noFields: true, error: 'No fillable fields found' };
+        setStatusPill('Не найдены поддерживаемые поля', 'warning', true);
+        const reported = await reportClassifiedTaskFailure({
+          reasonCode: 'NO_SUPPORTED_FIELDS',
+          taskMeta,
+          diagnostics: diag,
+          variant: 'error',
+        });
+        return {
+          ok: false,
+          noFields: true,
+          reasonCode: 'NO_SUPPORTED_FIELDS',
+          diagnostics: diag,
+          diagnosticsText: reported.diagText,
+          error: reported.reasonText,
+          payload,
+        };
       }
 
       payload.url = window.location.href;
@@ -2646,8 +7475,18 @@
         }
         setLogIndicator('error');
         const errMsg = response.error || 'Analysis failed.';
-        showErrorToast(errMsg, true);
-        return { ok: false, error: errMsg, response };
+        if (!isAutoRun) {
+          showErrorToast(errMsg, true);
+        }
+        return {
+          ok: false,
+          apiFailed: true,
+          error: errMsg,
+          details: response.details || '',
+          failureMeta: response.failureMeta || null,
+          response,
+          payload,
+        };
       }
 
       const data = response.data || {};
@@ -2655,6 +7494,10 @@
       const routeMeta = response.routeMeta || null;
       const imageStats = normalizeImageStats(response.imageStats);
       const switches = Array.isArray(routeMeta?.switches) ? routeMeta.switches : [];
+      const providerName =
+        (routeMeta && routeMeta.activeName) || (response.note && response.note.providerName) || '';
+      const modelName =
+        (routeMeta && routeMeta.activeModel) || (response.note && response.note.model) || '';
 
       if (switches.length > 0) {
         setLogIndicator('warn');
@@ -2689,6 +7532,52 @@
         });
       }
 
+      // 2b. Check whether LLM failed to produce any actionable answers (or images were missing)
+      const llmFailureCode = detectLlmCouldNotSolve(data, imageStats);
+      if (llmFailureCode) {
+        const extraDiag = [];
+        if (imageStats.total > 0) {
+          extraDiag.push(`Images: attached=${imageStats.attached}/${imageStats.total}, failed=${imageStats.failed}`);
+          if (imageStats.errors.length > 0) {
+            extraDiag.push(`Image errors: ${imageStats.errors.slice(0, 3).join('; ')}`);
+          }
+        }
+        if (data.explanation) {
+          extraDiag.push(`LLM note: ${String(data.explanation).slice(0, 260)}`);
+        }
+        setStatusPill(
+          llmFailureCode === 'IMAGES_MISSING' ? 'Ошибка загрузки изображений' : 'Модель не решила задание',
+          'warning',
+          true
+        );
+        const reported = await reportClassifiedTaskFailure({
+          reasonCode: llmFailureCode,
+          taskMeta,
+          diagnostics: diag,
+          extraDiagLines: extraDiag,
+          explanation: typeof data.explanation === 'string' ? data.explanation : '',
+          providerName,
+          model: modelName,
+          answers: Array.isArray(data.answers) ? data.answers : [],
+          dragActions: Array.isArray(data.dragActions) ? data.dragActions : [],
+          reorderActions: Array.isArray(data.reorderActions) ? data.reorderActions : [],
+          imageStats,
+          routeMeta,
+          variant: 'error',
+        });
+        return {
+          ok: false,
+          apiSucceeded: true,
+          reasonCode: llmFailureCode,
+          diagnostics: diag,
+          diagnosticsText: reported.diagText,
+          error: reported.reasonText,
+          data,
+          response,
+          payload,
+        };
+      }
+
       // 3. Apply answers to the page via filler.js
       const fillResult = await filler.applyAnswers(data);
       const filledCount = Number(fillResult?.filledCount) || 0;
@@ -2698,12 +7587,60 @@
       const costUsd = usage && Number.isFinite(Number(usage.cost)) ? Number(usage.cost) : 0;
       const unknownPricing = Boolean(usage && usage.unknownPricing);
 
+      const hasFillFailure = failedFields.length > 0 || (totalCount > 0 && filledCount === 0);
+
+      if (hasFillFailure) {
+        const failedLines = failedFields.map(
+          (f) => `${f?.fieldId || 'unknown'}: ${f?.reason || 'Failed to populate'}`
+        );
+        const costText = formatCostUsd(costUsd, unknownPricing);
+        setStatusPill(`Filled ${filledCount}/${totalCount} • ${costText}`, 'warning', true);
+
+        const reported = await reportClassifiedTaskFailure({
+          reasonCode: 'FILL_FAILED',
+          taskMeta,
+          diagnostics: diag,
+          extraDiagLines: [
+            `Filled ${filledCount}/${totalCount} field(s).`,
+            ...failedLines.slice(0, 6),
+          ],
+          explanation,
+          providerName,
+          model: modelName,
+          answers: Array.isArray(data.answers) ? data.answers : [],
+          dragActions: Array.isArray(data.dragActions) ? data.dragActions : [],
+          reorderActions: Array.isArray(data.reorderActions) ? data.reorderActions : [],
+          failedFields,
+          filledCount,
+          totalCount,
+          imageStats,
+          routeMeta,
+          variant: 'warning',
+        });
+
+        return {
+          ok: true,
+          apiSucceeded: true,
+          reasonCode: 'FILL_FAILED',
+          diagnostics: diag,
+          diagnosticsText: reported.diagText,
+          error: reported.reasonText,
+          filledCount,
+          totalCount,
+          failedFields,
+          explanation,
+          data,
+          response,
+          payload,
+        };
+      }
+
       const updatedNote = {
         ts: (response.note && Number(response.note.ts)) || Date.now(),
         url: window.location.href,
         ok: true,
-        providerName: (routeMeta && routeMeta.activeName) || (response.note && response.note.providerName) || '',
-        model: (routeMeta && routeMeta.activeModel) || (response.note && response.note.model) || '',
+        providerName,
+        model: modelName,
         explanation,
         answers: Array.isArray(data.answers) ? data.answers : [],
         dragActions: Array.isArray(data.dragActions) ? data.dragActions : [],
@@ -2720,30 +7657,36 @@
 
       // 4. Update status pill and Answer Note drawer (never auto-closing an open drawer)
       const costText = formatCostUsd(costUsd, unknownPricing);
-      const statusVariant =
-        totalCount === 0
-          ? 'info'
-          : failedFields.length > 0 || filledCount < totalCount
-            ? 'warning'
-            : 'success';
+      const statusVariant = totalCount === 0 ? 'info' : 'success';
 
       setStatusPill(`Filled ${filledCount}/${totalCount} • ${costText}`, statusVariant, true);
       renderDetailsCard(updatedNote);
 
       return {
         ok: true,
+        apiSucceeded: true,
         filledCount,
         totalCount,
         failedFields,
         explanation,
         data,
         response,
+        payload,
       };
     } catch (err) {
       const errMsg = err && err.message ? err.message : 'Unexpected error during Auto-Fill.';
-      setLogIndicator('error');
-      showErrorToast(errMsg, true);
-      return { ok: false, error: errMsg };
+      const reported = await reportClassifiedTaskFailure({
+        reasonCode: 'EXTRACTION_FAILED',
+        taskMeta,
+        extraDiagLines: [errMsg],
+        variant: 'error',
+      });
+      return {
+        ok: false,
+        reasonCode: 'EXTRACTION_FAILED',
+        diagnosticsText: reported.diagText,
+        error: errMsg,
+      };
     } finally {
       setProcessingState(false);
     }
@@ -2909,7 +7852,14 @@
       if (typeof pillDetailFormatter === 'function') {
         return pillDetailFormatter(sec);
       }
-      return phase === 'rpm_wait' ? `RPM ${sec}s` : `⏳ ${sec}s`;
+      if (phase === 'rpm_wait') return `RPM ${sec}s`;
+      if (phase === 'api_retry_wait') {
+        const prefix = typeof labelOrFormatter === 'string' && labelOrFormatter.trim()
+          ? labelOrFormatter.trim()
+          : 'API RETRY';
+        return `${prefix} • ${sec}s`;
+      }
+      return `⏳ ${sec}s`;
     };
 
     let lastSec = Math.max(1, Math.ceil(duration / 1000));
@@ -3053,9 +8003,12 @@
 
   function isMathJaxFormulaControl(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
-    if (el.matches && el.matches('.MathJax_Input, .gxst-formula-textbox')) return true;
-    return Boolean(el.closest && el.closest('.MathJax, .MathJax_SVG, .MathJax_Display, .gxst-formula-box-wrap'));
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') return false;
+    if (el.matches && el.matches('.MathJax_Input, .gxst-formula-textbox, .gxst-formula-select')) return true;
+    return Boolean(
+      el.closest &&
+        el.closest('.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display, .gxst-formula-box-wrap')
+    );
   }
 
   function isOwnElementDisplayed(el) {
@@ -3165,6 +8118,32 @@
   }
 
   /**
+   * Broader Case A detector: recognizes active task pages even when 0 standard editable
+   * fields are present (e.g., iframe/canvas/unsupported widget inside `#taskhtml` or an
+   * active `.test-ex-nav-v2__item.is-current` exercise view), so `extractor.js` can classify
+   * `NO_SUPPORTED_FIELDS` or `ALREADY_ANSWERED` instead of silently skipping.
+   */
+  function detectActiveTaskPage() {
+    const formRoot = detectActiveTaskForm();
+    if (formRoot) return formRoot;
+
+    const visibleContainer = [
+      document.querySelector('form.taskForm'),
+      document.querySelector('#taskhtml'),
+    ].find((el) => el && !isInsideExtensionUi(el) && isElementDisplayed(el));
+
+    if (!visibleContainer) return null;
+
+    if (findTaskSubmitButton()) {
+      return visibleContainer;
+    }
+    if (document.querySelector('.test-ex-nav-v2__item.is-current')) {
+      return visibleContainer;
+    }
+    return null;
+  }
+
+  /**
    * Locate the enabled visible task Submit/Next button while strictly refusing
    * finish/cancel/back/exit/reset buttons.
    * Prioritizes `#submitAnswerBtn` inside `form.taskForm .task-buttons` before generic submit buttons.
@@ -3253,37 +8232,42 @@
     );
   }
 
-  function getUnansweredTestNavUrlSet(navBar) {
-    const urls = new Set();
-    if (!navBar) return urls;
+  function getUnansweredTestNavKeySet(navBar) {
+    const keys = new Set();
+    if (!navBar) return keys;
     const links = navBar.querySelectorAll(
       '.test-ex-nav-v2__item:not(.is-answered):not(.is-current) a.test-ex-nav-v2__link'
     );
     for (const a of links) {
       const norm = parseSameOriginLinkUrl(a);
-      if (norm) urls.add(norm);
+      if (norm) {
+        keys.add(getTestAndTaskKeys(norm).taskKey);
+      }
     }
-    return urls;
+    return keys;
   }
 
-  function getAnsweredOrCurrentTestNavUrlSet(navBar) {
-    const urls = new Set();
-    if (!navBar) return urls;
+  function getAnsweredOrCurrentTestNavKeySet(navBar) {
+    const keys = new Set();
+    if (!navBar) return keys;
     const links = navBar.querySelectorAll(
       '.test-ex-nav-v2__item.is-answered a.test-ex-nav-v2__link, .test-ex-nav-v2__item.is-current a.test-ex-nav-v2__link'
     );
     for (const a of links) {
       const norm = parseSameOriginLinkUrl(a);
-      if (norm) urls.add(norm);
+      if (norm) {
+        keys.add(getTestAndTaskKeys(norm).taskKey);
+      }
     }
-    return urls;
+    return keys;
   }
 
   /**
    * Locate the next unanswered task link inside the YaKlass top test bar `.vs-test.test-ex-nav-v2`.
-   * Prefers unanswered items after `.is-current` before wrapping around to earlier ones.
+   * Deduplicates strictly by canonical `getTestAndTaskKeys(link.href).taskKey` against
+   * `solved` and current-session `failed` memory (never trusting raw URL equality).
    */
-  function findUnansweredTestNavLink(navBar, visitedSet, currentNormalizedUrl) {
+  function findUnansweredTestNavLink(navBar, memoryLookup, currentTaskKey) {
     if (!navBar) return null;
 
     const allItems = Array.from(navBar.querySelectorAll('.test-ex-nav-v2__item'));
@@ -3300,8 +8284,15 @@
       if (!isClickableControlEnabled(a)) continue;
       const normUrl = parseSameOriginLinkUrl(a);
       if (!normUrl) continue;
-      if (normUrl === currentNormalizedUrl) continue;
-      if (visitedSet && visitedSet.has(normUrl)) continue;
+      const linkKeys = getTestAndTaskKeys(normUrl);
+      if (currentTaskKey && linkKeys.taskKey === currentTaskKey) continue;
+      if (
+        memoryLookup &&
+        (memoryLookup.isSolved(linkKeys.testKey, linkKeys.taskKey) ||
+          memoryLookup.isSessionFailed(linkKeys.testKey, linkKeys.taskKey))
+      ) {
+        continue;
+      }
       validLinks.push(a);
     }
 
@@ -3325,44 +8316,68 @@
     return validLinks[0];
   }
 
-  function areAllTestNavItemsAnswered(navBar, visitedSet, currentNormalizedUrl, justSubmittedCurrent = false) {
+  function areAllTestNavItemsHandled(navBar, memoryLookup, currentKeys, justHandledCurrent = false) {
     if (!navBar) return false;
     const allItems = Array.from(navBar.querySelectorAll('.test-ex-nav-v2__item'));
     if (allItems.length === 0) return false;
-    if (allItems.every((item) => item.classList.contains('is-answered'))) {
-      return true;
-    }
-    if (justSubmittedCurrent) {
-      return allItems.every(
-        (item) =>
-          item.classList.contains('is-answered') ||
-          (item.classList.contains('is-current') &&
-            Boolean(visitedSet && visitedSet.has(currentNormalizedUrl)))
-      );
-    }
-    return false;
+
+    return allItems.every((item) => {
+      if (item.classList.contains('is-answered')) return true;
+      const link = item.querySelector('a.test-ex-nav-v2__link');
+      const normUrl = link ? parseSameOriginLinkUrl(link) : null;
+      if (normUrl) {
+        const k = getTestAndTaskKeys(normUrl);
+        if (
+          memoryLookup &&
+          (memoryLookup.isSolved(k.testKey, k.taskKey) ||
+            memoryLookup.isSessionFailed(k.testKey, k.taskKey))
+        ) {
+          return true;
+        }
+      }
+      if (item.classList.contains('is-current')) {
+        if (justHandledCurrent) return true;
+        if (
+          currentKeys &&
+          memoryLookup &&
+          (memoryLookup.isSolved(currentKeys.testKey, currentKeys.taskKey) ||
+            memoryLookup.isSessionFailed(currentKeys.testKey, currentKeys.taskKey))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    });
   }
 
   /**
    * Fallback "Next task" link (`a.nav-btn-right`):
-   * Allowed ONLY if it points to an unanswered task in `.test-ex-nav-v2` OR no `.test-ex-nav-v2` bar is present.
+   * Allowed ONLY if it points to an unanswered & unrecorded task in `.test-ex-nav-v2`
+   * OR no `.test-ex-nav-v2` bar is present.
    */
-  function findFallbackNextBtnRight(navBar, visitedSet, currentNormalizedUrl) {
+  function findFallbackNextBtnRight(navBar, memoryLookup, currentTaskKey) {
     const candidates = Array.from(document.querySelectorAll('a.nav-btn-right'));
     if (candidates.length === 0) return null;
 
-    const unansweredNavUrls = navBar ? getUnansweredTestNavUrlSet(navBar) : null;
+    const unansweredNavKeys = navBar ? getUnansweredTestNavKeySet(navBar) : null;
 
     for (const a of candidates) {
       if (!isClickableControlEnabled(a)) continue;
       if (isForbiddenSubmitControl(a)) continue;
       const normUrl = parseSameOriginLinkUrl(a);
       if (!normUrl) continue;
-      if (normUrl === currentNormalizedUrl) continue;
-      if (visitedSet && visitedSet.has(normUrl)) continue;
+      const linkKeys = getTestAndTaskKeys(normUrl);
+      if (currentTaskKey && linkKeys.taskKey === currentTaskKey) continue;
+      if (
+        memoryLookup &&
+        (memoryLookup.isSolved(linkKeys.testKey, linkKeys.taskKey) ||
+          memoryLookup.isSessionFailed(linkKeys.testKey, linkKeys.taskKey))
+      ) {
+        continue;
+      }
 
       if (navBar) {
-        if (!unansweredNavUrls.has(normUrl)) {
+        if (!unansweredNavKeys.has(linkKeys.taskKey)) {
           continue;
         }
       } else if (isTaskLinkMarkedCompleted(a)) {
@@ -3376,7 +8391,7 @@
   }
 
   /**
-   * Overview link (`a.test-ex-nav-v2__overview`, "Список заданий") when all tasks in `.test-ex-nav-v2` are answered.
+   * Overview link (`a.test-ex-nav-v2__overview`, "Список заданий") when all tasks in `.test-ex-nav-v2` are handled.
    */
   function findTestNavOverviewLink(navBar, currentNormalizedUrl) {
     const link =
@@ -3391,10 +8406,10 @@
   /**
    * Case B Step 1: Find a visible "Next task" / "Start" / "Continue" button or link.
    */
-  function findNextOrStartButton(visitedSet = null, currentNormalizedUrl = '') {
+  function findNextOrStartButton(memoryLookup = null, currentTaskKey = '') {
     const navBar = getTestExNavBar();
-    const unansweredNavUrls = navBar ? getUnansweredTestNavUrlSet(navBar) : null;
-    const answeredNavUrls = navBar ? getAnsweredOrCurrentTestNavUrlSet(navBar) : null;
+    const unansweredNavKeys = navBar ? getUnansweredTestNavKeySet(navBar) : null;
+    const answeredNavKeys = navBar ? getAnsweredOrCurrentTestNavKeySet(navBar) : null;
 
     const scopes = [
       document.querySelector('.exercise-content'),
@@ -3414,13 +8429,20 @@
         if (el.tagName === 'A') {
           const normUrl = parseSameOriginLinkUrl(el);
           if (normUrl) {
-            if (currentNormalizedUrl && normUrl === currentNormalizedUrl) continue;
-            if (visitedSet && visitedSet.has(normUrl)) continue;
+            const linkKeys = getTestAndTaskKeys(normUrl);
+            if (currentTaskKey && linkKeys.taskKey === currentTaskKey) continue;
+            if (
+              memoryLookup &&
+              (memoryLookup.isSolved(linkKeys.testKey, linkKeys.taskKey) ||
+                memoryLookup.isSessionFailed(linkKeys.testKey, linkKeys.taskKey))
+            ) {
+              continue;
+            }
             if (navBar) {
-              if (el.matches('a.nav-btn-right') && !unansweredNavUrls.has(normUrl)) {
+              if (el.matches('a.nav-btn-right') && !unansweredNavKeys.has(linkKeys.taskKey)) {
                 continue;
               }
-              if (answeredNavUrls.has(normUrl)) {
+              if (answeredNavKeys.has(linkKeys.taskKey)) {
                 continue;
               }
             }
@@ -3496,11 +8518,12 @@
 
   /**
    * Case B Step 2: Find the next unanswered task link in the YaKlass test nav bar or test task list.
+   * Deduplicates strictly by canonical `getTestAndTaskKeys(link.href).taskKey`.
    */
-  function findUnansweredTaskLink(visitedSet, currentNormalizedUrl) {
+  function findUnansweredTaskLink(memoryLookup, currentTaskKey) {
     const navBar = getTestExNavBar();
     if (navBar) {
-      const navLink = findUnansweredTestNavLink(navBar, visitedSet, currentNormalizedUrl);
+      const navLink = findUnansweredTestNavLink(navBar, memoryLookup, currentTaskKey);
       if (navLink) return navLink;
     }
 
@@ -3548,8 +8571,15 @@
       if (parsedUrl.origin !== window.location.origin) continue;
 
       const normUrl = `${parsedUrl.origin}${parsedUrl.pathname}${parsedUrl.search}`;
-      if (normUrl === currentNormalizedUrl) continue;
-      if (visitedSet.has(normUrl)) continue;
+      const linkKeys = getTestAndTaskKeys(normUrl);
+      if (currentTaskKey && linkKeys.taskKey === currentTaskKey) continue;
+      if (
+        memoryLookup &&
+        (memoryLookup.isSolved(linkKeys.testKey, linkKeys.taskKey) ||
+          memoryLookup.isSessionFailed(linkKeys.testKey, linkKeys.taskKey))
+      ) {
+        continue;
+      }
 
       const matchesTaskHref = /Exercise|TestWorkRun/i.test(`${parsedUrl.pathname}${parsedUrl.search}`);
       const insideTaskContainer = Boolean(
@@ -3636,6 +8666,23 @@
     }
   }
 
+  async function recordAutoRunTaskFailure(taskMeta, reasonCode, message) {
+    await recordFailedTaskMemory(taskMeta, reasonCode, message);
+    const { state } = await readAutoRunStorage();
+    const existingList = Array.isArray(state.failedTaskList) ? state.failedTaskList : [];
+    const nextEntry = {
+      taskKey: taskMeta.taskKey,
+      pos: taskMeta.pos || '',
+      title: taskMeta.title || '',
+      reasonCode: String(reasonCode || 'EXTRACTION_FAILED'),
+      message: String(message || '').slice(0, 500),
+    };
+    const filtered = existingList.filter((item) => item && item.taskKey !== taskMeta.taskKey);
+    filtered.push(nextEntry);
+    await patchAutoRunState({ failedTaskList: filtered }, { onlyIfActive: false });
+    return filtered;
+  }
+
   async function runAutoRunLoop() {
     if (autoRunLoopRunning) {
       return;
@@ -3663,8 +8710,19 @@
 
         renderAutoRunControls(state);
 
+        // Sync any DOM `.is-answered` tasks in `.test-ex-nav-v2` into persistent solved memory
+        const topNavBar = getTestExNavBar();
+        if (topNavBar) {
+          await syncDomAnsweredTasks(topNavBar);
+        }
+
+        const allMemory = await readAllSolvedMemory();
+        const memoryLookup = createMemoryLookup(allMemory, state);
+
         const currentUrl = normalizePageUrl(window.location.href);
-        const activeTaskRoot = detectActiveTaskForm();
+        const taskMeta = getCurrentTaskMeta(window.location.href);
+        const activeTaskRoot = detectActiveTaskPage();
+        let handledCurrentHere = false;
         let submittedFromUrl = '';
         let shouldRunCaseB = !activeTaskRoot;
 
@@ -3672,140 +8730,456 @@
         // Case A — Active Task Page
         // -------------------------------------------------------------------
         if (activeTaskRoot) {
-          // 1. Anti-loop check
-          if (state.lastSubmittedUrl && currentUrl === state.lastSubmittedUrl) {
-            const nextRetries = (state.sameUrlRetries || 0) + 1;
-            await patchAutoRunState({ sameUrlRetries: nextRetries }, { onlyIfActive: true });
-            if (nextRetries >= 2) {
-              await stopAutoRunFromContent('Task did not advance after submit');
-              showToast('Auto-Run stopped: task did not advance after submit', 'warning', {
-                showLogAction: true,
-              });
-              return;
-            }
-          } else if (state.sameUrlRetries > 0) {
-            await patchAutoRunState({ sameUrlRetries: 0 }, { onlyIfActive: true });
+          // 0. Smart Skip BEFORE calling any API or consuming RPM
+          const posLabel = taskMeta.pos ? `#${taskMeta.pos}` : taskMeta.taskKey;
+          const isCurrentNavAnswered = Boolean(
+            document.querySelector('.test-ex-nav-v2__item.is-current.is-answered')
+          );
+
+          if (isCurrentNavAnswered) {
+            await recordSolvedTask(taskMeta, 'dom_is_answered');
+            await logToBackground('info', `Skipped solved task ${posLabel} (DOM .is-answered)`);
+            showToast(`Skipped solved task ${posLabel}`, 'info', { autoHideMs: 2500 });
+            handledCurrentHere = true;
+            shouldRunCaseB = true;
+          } else if (memoryLookup.isSolved(taskMeta.testKey, taskMeta.taskKey)) {
+            await logToBackground('info', `Skipped solved task ${posLabel} (persistent memory)`);
+            showToast(`Skipped solved task ${posLabel}`, 'info', { autoHideMs: 2500 });
+            handledCurrentHere = true;
+            shouldRunCaseB = true;
+          } else if (memoryLookup.isSessionFailed(taskMeta.testKey, taskMeta.taskKey)) {
+            await logToBackground(
+              'info',
+              `Skipped failed task ${posLabel} (already failed in this Auto-Run session)`
+            );
+            handledCurrentHere = true;
+            shouldRunCaseB = true;
           }
 
-          // 2. Record start time and choose humanized total duration
-          const taskStartedAt = Date.now();
-          const targetSec =
-            settings.minSec + Math.random() * Math.max(0, settings.maxSec - settings.minSec);
+          let prePayload = null;
 
-          // 3. RPM Gate
-          while (true) {
-            if (autoRunAbortRequested) return;
-            const latestBeforeRpm = await readAutoRunStorage();
-            if (!latestBeforeRpm.state.active) return;
+          if (!shouldRunCaseB) {
+            // 1. Anti-loop check (by canonical taskKey, only when stuck on same submitted task)
+            const lastSubmittedKey = state.lastSubmittedUrl
+              ? getTestAndTaskKeys(state.lastSubmittedUrl).taskKey
+              : '';
+            if (lastSubmittedKey && taskMeta.taskKey === lastSubmittedKey) {
+              const nextRetries = (state.sameUrlRetries || 0) + 1;
+              await patchAutoRunState({ sameUrlRetries: nextRetries }, { onlyIfActive: true });
+              if (nextRetries >= 2) {
+                await stopAutoRunFromContent('Task did not advance after submit');
+                showAlertBanner({
+                  headline: 'АВТОПИЛОТ ОСТАНОВЛЕН: ЗАДАНИЕ НЕ ПЕРЕКЛЮЧИЛОСЬ ПОСЛЕ ОТПРАВКИ',
+                  reasonLine: `ПРИЧИНА: СТРАНИЦА ЗАДАНИЯ ${posLabel} ОСТАЛАСЬ ПРЕЖНЕЙ ПОСЛЕ ПОВТОРНОЙ ОТПРАВКИ`,
+                  diagnostics: `taskKey=${taskMeta.taskKey}`,
+                  variant: 'warning',
+                });
+                return;
+              }
+            } else if (state.sameUrlRetries > 0) {
+              await patchAutoRunState({ sameUrlRetries: 0 }, { onlyIfActive: true });
+            }
 
-            const rpmRes = await sendRuntimeMessage({ type: 'CHECK_AND_RECORD_RPM' });
-            if (rpmRes && rpmRes.allowed) {
+            // 2. Pre-extract task diagnostics BEFORE RPM gate / API call
+            const extractor = ykNs.extractor;
+            if (extractor && typeof extractor.extractTaskContext === 'function') {
+              try {
+                prePayload = await extractor.extractTaskContext();
+              } catch (extractErr) {
+                const errMsg =
+                  extractErr && extractErr.message
+                    ? extractErr.message
+                    : 'Unexpected extraction error';
+                await reportClassifiedTaskFailure({
+                  reasonCode: 'EXTRACTION_FAILED',
+                  taskMeta,
+                  extraDiagLines: [errMsg],
+                  variant: 'error',
+                });
+                await recordAutoRunTaskFailure(taskMeta, 'EXTRACTION_FAILED', errMsg);
+                if (!settings.skipUnsolvableTasks) {
+                  await stopAutoRunFromContent(`Extraction failed on task ${posLabel}`);
+                  return;
+                }
+                const alive = await sleepWithCountdown(
+                  1500,
+                  'navigating',
+                  (sec) => `Skipping broken task in ${sec}s`,
+                  (sec) => `⏳ ${sec}s`
+                );
+                if (!alive) return;
+                handledCurrentHere = true;
+                shouldRunCaseB = true;
+              }
+            }
+
+            if (!shouldRunCaseB && prePayload) {
+              const diag = prePayload.taskDiagnostics || null;
+              const fieldsCount = Array.isArray(prePayload.fields) ? prePayload.fields.length : 0;
+              const dragCount = Array.isArray(prePayload.dragItems) ? prePayload.dragItems.length : 0;
+              const dropCount = Array.isArray(prePayload.dropZones) ? prePayload.dropZones.length : 0;
+
+              if (diag && diag.isAlreadyAnsweredDom) {
+                await recordSolvedTask(taskMeta, 'dom_is_answered');
+                await logToBackground('info', `Skipped solved task ${posLabel} (read-only DOM)`);
+                showToast(`Skipped solved task ${posLabel}`, 'info', { autoHideMs: 2500 });
+                handledCurrentHere = true;
+                shouldRunCaseB = true;
+              } else if (!prePayload.containerFound) {
+                const reported = await reportClassifiedTaskFailure({
+                  reasonCode: 'EXTRACTION_FAILED',
+                  taskMeta,
+                  diagnostics: diag,
+                  extraDiagLines: ['#taskhtml missing during Auto-Run.'],
+                  variant: 'error',
+                });
+                await recordAutoRunTaskFailure(taskMeta, 'EXTRACTION_FAILED', reported.reasonText);
+                if (!settings.skipUnsolvableTasks) {
+                  await stopAutoRunFromContent(`Extraction failed on task ${posLabel}`);
+                  return;
+                }
+                const alive = await sleepWithCountdown(
+                  1500,
+                  'navigating',
+                  (sec) => `Skipping task in ${sec}s`,
+                  (sec) => `⏳ ${sec}s`
+                );
+                if (!alive) return;
+                handledCurrentHere = true;
+                shouldRunCaseB = true;
+              } else if (fieldsCount === 0 && dragCount === 0 && dropCount === 0) {
+                const reported = await reportClassifiedTaskFailure({
+                  reasonCode: 'NO_SUPPORTED_FIELDS',
+                  taskMeta,
+                  diagnostics: diag,
+                  variant: 'error',
+                });
+                await recordAutoRunTaskFailure(taskMeta, 'NO_SUPPORTED_FIELDS', reported.reasonText);
+                if (!settings.skipUnsolvableTasks) {
+                  await stopAutoRunFromContent(`No supported fields on task ${posLabel}`);
+                  return;
+                }
+                const alive = await sleepWithCountdown(
+                  1500,
+                  'navigating',
+                  (sec) => `Skipping unsupported task in ${sec}s`,
+                  (sec) => `⏳ ${sec}s`
+                );
+                if (!alive) return;
+                handledCurrentHere = true;
+                shouldRunCaseB = true;
+              }
+            }
+          }
+
+          if (!shouldRunCaseB) {
+            // 3. Record start time and humanized target duration
+            const taskStartedAt = Date.now();
+            const targetSec =
+              settings.minSec + Math.random() * Math.max(0, settings.maxSec - settings.minSec);
+
+            // 4. Inner API Retry Backoff Loop on the SAME current task
+            let fillOutcome = null;
+            while (true) {
+              if (autoRunAbortRequested) return;
+              const loopSnap = await readAutoRunStorage();
+              if (!loopSnap.state.active) return;
+
+              // 4a. RPM Gate
+              while (true) {
+                if (autoRunAbortRequested) return;
+                const latestBeforeRpm = await readAutoRunStorage();
+                if (!latestBeforeRpm.state.active) return;
+
+                const rpmRes = await sendRuntimeMessage({ type: 'CHECK_AND_RECORD_RPM' });
+                if (rpmRes && rpmRes.allowed) {
+                  break;
+                }
+                const waitMs = Math.max(1000, Number(rpmRes && rpmRes.waitMs) || 5000);
+                const stillActive = await sleepWithCountdown(
+                  waitMs,
+                  'rpm_wait',
+                  (sec) => `RPM limit: ${sec}s`,
+                  (sec) => `RPM ${sec}s`
+                );
+                if (!stillActive) return;
+              }
+
+              // 4b. RUN_ANALYSIS + Form-filling pipeline
+              const solvingState = await patchAutoRunState(
+                {
+                  phase: 'solving',
+                  statusText: 'Solving task...',
+                  nextActionAt: 0,
+                },
+                { onlyIfActive: true }
+              );
+              if (!solvingState) return;
+
+              fillOutcome = await executeAutoFillPipeline({
+                isAutoRun: true,
+                preExtractedPayload: prePayload,
+              });
+
+              const afterSolve = await readAutoRunStorage();
+              if (!afterSolve.state.active || autoRunAbortRequested) {
+                return;
+              }
+
+              // Handle API-level failure (all providers failed / 0 enabled / all 401-403 invalid)
+              if (fillOutcome.apiFailed) {
+                const failureMeta = fillOutcome.failureMeta || {};
+                const latestErr = fillOutcome.error || 'All API providers failed.';
+                const latestDetails = fillOutcome.details || latestErr;
+                const activeSettings = afterSolve.settings;
+
+                if (failureMeta.enabledCount === 0) {
+                  const headline = 'ОШИБКА: НЕ ДОБАВЛЕНО НИ ОДНОГО АКТИВНОГО API-ПРОВАЙДЕРА';
+                  const reasonLine =
+                    'ПРИЧИНА: ОТКРОЙТЕ POPUP РАСШИРЕНИЯ И ДОБАВЬТЕ ХОТЯ БЫ ОДИН ВКЛЮЧЁННЫЙ API-КЛЮЧ';
+                  await stopAutoRunFromContent(headline);
+                  await logToBackground('error', headline, latestErr);
+                  showAlertBanner({
+                    headline,
+                    reasonLine,
+                    diagnostics: latestErr,
+                    variant: 'error',
+                  });
+                  return;
+                }
+
+                if (failureMeta.allInvalid === true) {
+                  const headline =
+                    'АВТОПИЛОТ ОСТАНОВЛЕН: ВСЕ API-КЛЮЧИ ОТКЛОНЕНЫ (401/403). ПРОВЕРЬТЕ КЛЮЧИ ИЛИ ДОБАВЬТЕ РАБОЧИЕ';
+                  const reasonLine =
+                    'ПРИЧИНА: ВСЕ АКТИВНЫЕ ПРОВАЙДЕРЫ ВЕРНУЛИ ОШИБКУ АВТОРИЗАЦИИ (HTTP 401/403)';
+                  await stopAutoRunFromContent(headline);
+                  await logToBackground('error', headline, latestDetails);
+                  showAlertBanner({
+                    headline,
+                    reasonLine,
+                    diagnostics: latestErr,
+                    variant: 'error',
+                  });
+                  return;
+                }
+
+                // Recoverable temporary failure (429 / 5xx / timeout / network / parse / mixed)
+                const nextRound = (afterSolve.state.apiRetryRound || 0) + 1;
+                const maxRounds = activeSettings.maxApiRetryRounds;
+
+                await patchAutoRunState(
+                  {
+                    apiRetryRound: nextRound,
+                    lastAllApiError: latestErr,
+                  },
+                  { onlyIfActive: true }
+                );
+
+                if (nextRound > maxRounds) {
+                  const headline = `АВТОПИЛОТ ОСТАНОВЛЕН: ВСЕ API НЕ ОТВЕТИЛИ ПОСЛЕ ${maxRounds} ПОПЫТОК ПОВТОРА`;
+                  const reasonLine = `ПРИЧИНА: ИСЧЕРПАН ЛИМИТ ПОВТОРНЫХ ПОПЫТОК (${maxRounds}/${maxRounds})`;
+                  await stopAutoRunFromContent(headline);
+                  await logToBackground('error', headline, latestDetails);
+                  await persistAnswerNote({
+                    ts: Date.now(),
+                    url: window.location.href,
+                    ok: false,
+                    providerName: '',
+                    model: '',
+                    explanation: '',
+                    answers: [],
+                    dragActions: [],
+                    reorderActions: [],
+                    failedFields: [],
+                    error: `${headline}\n${reasonLine}\n${latestErr}`,
+                  });
+                  showAlertBanner({
+                    headline,
+                    reasonLine,
+                    diagnostics: latestErr,
+                    variant: 'error',
+                  });
+                  return;
+                }
+
+                const waitSec = Math.min(
+                  activeSettings.maxRetryDelaySec,
+                  Math.round(
+                    activeSettings.baseRetryDelaySec *
+                      Math.pow(activeSettings.retryBackoffMultiplier, nextRound - 1)
+                  )
+                );
+
+                await logToBackground(
+                  'warn',
+                  `All APIs failed. Retry round ${nextRound}/${maxRounds} scheduled in ${waitSec}s`,
+                  latestErr
+                );
+
+                const retryBannerLabel = `ВСЕ API НЕДОСТУПНЫ • ПОВТОР ${nextRound}/${maxRounds}`;
+                const stillActiveAfterRetryWait = await sleepWithCountdown(
+                  waitSec * 1000,
+                  'api_retry_wait',
+                  retryBannerLabel
+                );
+                if (!stillActiveAfterRetryWait) return;
+
+                try {
+                  await sendRuntimeMessage({
+                    type: 'PREPARE_API_RETRY_ROUND',
+                    round: nextRound,
+                    maxRounds,
+                  });
+                } catch {
+                  // Continue retry attempt even if status reset failed
+                }
+
+                // Re-attempt RUN_ANALYSIS on the SAME current task
+                continue;
+              }
+
+              // Any successful API response resets apiRetryRound immediately!
+              if (
+                (fillOutcome.apiSucceeded || fillOutcome.ok) &&
+                (afterSolve.state.apiRetryRound > 0 || afterSolve.state.lastAllApiError)
+              ) {
+                await patchAutoRunState(
+                  { apiRetryRound: 0, lastAllApiError: '' },
+                  { onlyIfActive: true }
+                );
+              }
               break;
             }
-            const waitMs = Math.max(1000, Number(rpmRes && rpmRes.waitMs) || 5000);
-            const stillActive = await sleepWithCountdown(
-              waitMs,
-              'rpm_wait',
-              (sec) => `RPM limit: ${sec}s`,
-              (sec) => `RPM ${sec}s`
-            );
-            if (!stillActive) return;
-          }
 
-          // 4. Extraction -> RUN_ANALYSIS -> Form-filling pipeline
-          const solvingState = await patchAutoRunState(
-            {
-              phase: 'solving',
-              statusText: 'Solving task...',
-              nextActionAt: 0,
-            },
-            { onlyIfActive: true }
-          );
-          if (!solvingState) return;
+            if (!fillOutcome) return;
 
-          const fillOutcome = await executeAutoFillPipeline();
-
-          const afterSolve = await readAutoRunStorage();
-          if (!afterSolve.state.active || autoRunAbortRequested) {
-            return;
-          }
-
-          if (fillOutcome.noTask || fillOutcome.noFields) {
-            shouldRunCaseB = true;
-          } else if (!fillOutcome.ok) {
-            await stopAutoRunFromContent(fillOutcome.error || 'Analysis failed');
-            showErrorToast(fillOutcome.error || 'Analysis failed.', true);
-            return;
-          } else if (
-            settings.stopOnFillError &&
-            Array.isArray(fillOutcome.failedFields) &&
-            fillOutcome.failedFields.length > 0
-          ) {
-            const failCount = fillOutcome.failedFields.length;
-            await stopAutoRunFromContent(`${failCount} field(s) failed to fill`);
-            openCardOnTab('answer');
-            showToast(
-              `Auto-Run paused: ${failCount} field${failCount === 1 ? '' : 's'} failed to fill. Fix manually and resume.`,
-              'warning',
-              { showLogAction: true }
-            );
-            return;
-          } else {
-            // 5. Humanized Delay before clicking Submit
-            const elapsedMs = Date.now() - taskStartedAt;
-            const remainingMs = Math.max(1500, Math.round(targetSec * 1000 - elapsedMs));
-            const stillActiveAfterDelay = await sleepWithCountdown(
-              remainingMs,
-              'delay_wait',
-              (sec) => `Submit in ${sec}s`,
-              (sec) => `⏳ ${sec}s`
-            );
-            if (!stillActiveAfterDelay) return;
-
-            // 6. Re-verify active, persist solved metadata, and click Submit
-            const preSubmit = await readAutoRunStorage();
-            if (!preSubmit.state.active || autoRunAbortRequested) return;
-
-            const submitBtn = findTaskSubmitButton();
-            if (!submitBtn) {
-              await stopAutoRunFromContent('Submit button not found');
-              showToast('Auto-Run stopped: task submit button not found.', 'warning', {
-                showLogAction: true,
-              });
+            if (fillOutcome.alreadyAnswered || fillOutcome.reasonCode === 'ALREADY_ANSWERED') {
+              await recordSolvedTask(taskMeta, 'dom_is_answered');
+              handledCurrentHere = true;
+              shouldRunCaseB = true;
+            } else if (
+              fillOutcome.reasonCode === 'NO_SUPPORTED_FIELDS' ||
+              fillOutcome.reasonCode === 'IMAGES_MISSING' ||
+              fillOutcome.reasonCode === 'LLM_COULD_NOT_SOLVE' ||
+              fillOutcome.reasonCode === 'EXTRACTION_FAILED'
+            ) {
+              await recordAutoRunTaskFailure(
+                taskMeta,
+                fillOutcome.reasonCode,
+                fillOutcome.error || FAILURE_REASON_UPPER[fillOutcome.reasonCode] || 'Task failed'
+              );
+              if (!settings.skipUnsolvableTasks) {
+                await stopAutoRunFromContent(
+                  `${fillOutcome.reasonCode} on task ${posLabel}`
+                );
+                return;
+              }
+              const alive = await sleepWithCountdown(
+                1500,
+                'navigating',
+                (sec) => `Skipping failed task in ${sec}s`,
+                (sec) => `⏳ ${sec}s`
+              );
+              if (!alive) return;
+              handledCurrentHere = true;
+              shouldRunCaseB = true;
+            } else if (fillOutcome.reasonCode === 'FILL_FAILED') {
+              await recordAutoRunTaskFailure(
+                taskMeta,
+                'FILL_FAILED',
+                fillOutcome.error || FAILURE_REASON_UPPER.FILL_FAILED
+              );
+              if (settings.stopOnFillError) {
+                const failCount = Array.isArray(fillOutcome.failedFields)
+                  ? fillOutcome.failedFields.length
+                  : 1;
+                await stopAutoRunFromContent(`${failCount} field(s) failed to fill`);
+                openCardOnTab('answer');
+                return;
+              }
+              const alive = await sleepWithCountdown(
+                1500,
+                'navigating',
+                (sec) => `Skipping fill-failed task in ${sec}s`,
+                (sec) => `⏳ ${sec}s`
+              );
+              if (!alive) return;
+              handledCurrentHere = true;
+              shouldRunCaseB = true;
+            } else if (!fillOutcome.ok) {
+              await stopAutoRunFromContent(fillOutcome.error || 'Analysis failed');
+              showErrorToast(fillOutcome.error || 'Analysis failed.', true);
               return;
+            } else {
+              // 5. Humanized Delay before clicking Submit
+              const elapsedMs = Date.now() - taskStartedAt;
+              const remainingMs = Math.max(1500, Math.round(targetSec * 1000 - elapsedMs));
+              const stillActiveAfterDelay = await sleepWithCountdown(
+                remainingMs,
+                'delay_wait',
+                (sec) => `Submit in ${sec}s`,
+                (sec) => `⏳ ${sec}s`
+              );
+              if (!stillActiveAfterDelay) return;
+
+              // 6. Re-verify active, locate submit button, record solved memory, and click Submit
+              const preSubmit = await readAutoRunStorage();
+              if (!preSubmit.state.active || autoRunAbortRequested) return;
+
+              const submitBtn = findTaskSubmitButton();
+              if (!submitBtn) {
+                await reportClassifiedTaskFailure({
+                  reasonCode: 'FILL_FAILED',
+                  taskMeta,
+                  extraDiagLines: ['Submit button (#submitAnswerBtn) not found after filling.'],
+                  variant: 'warning',
+                });
+                await recordAutoRunTaskFailure(
+                  taskMeta,
+                  'FILL_FAILED',
+                  'Submit button not found'
+                );
+                await stopAutoRunFromContent('Submit button not found');
+                return;
+              }
+
+              const nextVisited = Array.from(
+                new Set([...(preSubmit.state.visitedTaskUrls || []), currentUrl])
+              );
+              const nextSolvedCount = (preSubmit.state.solvedCount || 0) + 1;
+
+              const savedSubmit = await patchAutoRunState(
+                {
+                  visitedTaskUrls: nextVisited,
+                  lastSubmittedUrl: currentUrl,
+                  solvedCount: nextSolvedCount,
+                  phase: 'submitting',
+                  statusText: 'Submitting answer...',
+                  nextActionAt: 0,
+                },
+                { onlyIfActive: true }
+              );
+              if (!savedSubmit) return;
+
+              // Record taskKey into persistent solved memory ONLY on successful fill + submit click
+              await recordSolvedTask(taskMeta, 'autorun_submit');
+
+              submittedFromUrl = currentUrl;
+              handledCurrentHere = true;
+              clickControlSafely(submitBtn);
+
+              // Wait 3500ms after clicking; if page did not reload, continue to Case B
+              const aliveAfterSubmit = await sleepWithCountdown(
+                3500,
+                'submitting',
+                (sec) => `Waiting after submit (${sec}s)`,
+                () => 'Submitting…'
+              );
+              if (!aliveAfterSubmit) return;
+
+              shouldRunCaseB = true;
             }
-
-            const nextVisited = Array.from(
-              new Set([...(preSubmit.state.visitedTaskUrls || []), currentUrl])
-            );
-            const nextSolvedCount = (preSubmit.state.solvedCount || 0) + 1;
-
-            const savedSubmit = await patchAutoRunState(
-              {
-                visitedTaskUrls: nextVisited,
-                lastSubmittedUrl: currentUrl,
-                solvedCount: nextSolvedCount,
-                phase: 'submitting',
-                statusText: 'Submitting answer...',
-                nextActionAt: 0,
-              },
-              { onlyIfActive: true }
-            );
-            if (!savedSubmit) return;
-
-            submittedFromUrl = currentUrl;
-            clickControlSafely(submitBtn);
-
-            // Wait 3500ms after clicking; if page did not reload, continue to Case B
-            const aliveAfterSubmit = await sleepWithCountdown(
-              3500,
-              'submitting',
-              (sec) => `Waiting after submit (${sec}s)`,
-              () => 'Submitting…'
-            );
-            if (!aliveAfterSubmit) return;
-
-            shouldRunCaseB = true;
           }
         }
 
@@ -3817,8 +9191,14 @@
           if (!bState.active || autoRunAbortRequested) return;
 
           const nowUrl = normalizePageUrl(window.location.href);
-          const visitedSet = new Set(bState.visitedTaskUrls || []);
+          const nowKeys = getTestAndTaskKeys(window.location.href);
           const navBar = getTestExNavBar();
+          if (navBar) {
+            await syncDomAnsweredTasks(navBar);
+          }
+
+          const latestMemoryMap = await readAllSolvedMemory();
+          const bMemoryLookup = createMemoryLookup(latestMemoryMap, bState);
 
           const navigateToLink = async (linkEl, countdownText, loadingText) => {
             const stillActive = await sleepWithCountdown(
@@ -3848,7 +9228,7 @@
               window.location.assign(targetHref);
               return 'done';
             }
-            if (detectActiveTaskForm()) {
+            if (detectActiveTaskPage()) {
               return 'continue';
             }
             return 'done';
@@ -3856,8 +9236,8 @@
 
           // 1. Real YaKlass top task bar `.vs-test.test-ex-nav-v2` navigation
           if (navBar) {
-            // 1a. Unanswered task links in `.test-ex-nav-v2`
-            const navUnanswered = findUnansweredTestNavLink(navBar, visitedSet, nowUrl);
+            // 1a. Unanswered & unrecorded task links in `.test-ex-nav-v2`
+            const navUnanswered = findUnansweredTestNavLink(navBar, bMemoryLookup, nowKeys.taskKey);
             if (navUnanswered) {
               const res = await navigateToLink(
                 navUnanswered,
@@ -3869,7 +9249,7 @@
             }
 
             // 1b. Fallback `a.nav-btn-right` ONLY if it points to an unanswered task in `.test-ex-nav-v2`
-            const navNextRight = findFallbackNextBtnRight(navBar, visitedSet, nowUrl);
+            const navNextRight = findFallbackNextBtnRight(navBar, bMemoryLookup, nowKeys.taskKey);
             if (navNextRight) {
               const res = await navigateToLink(
                 navNextRight,
@@ -3880,9 +9260,11 @@
               return;
             }
 
-            // 1c. All tasks in `.test-ex-nav-v2` have `.is-answered` -> navigate to Overview ("Список заданий")
-            const justSubmittedHere = Boolean(submittedFromUrl && submittedFromUrl === nowUrl);
-            if (areAllTestNavItemsAnswered(navBar, visitedSet, nowUrl, justSubmittedHere)) {
+            // 1c. All tasks in `.test-ex-nav-v2` are answered/handled -> navigate to Overview ("Список заданий")
+            const justHandledHere = Boolean(
+              handledCurrentHere || (submittedFromUrl && submittedFromUrl === nowUrl)
+            );
+            if (areAllTestNavItemsHandled(navBar, bMemoryLookup, nowKeys, justHandledHere)) {
               const overviewLink = findTestNavOverviewLink(navBar, nowUrl);
               if (overviewLink) {
                 const res = await navigateToLink(
@@ -3898,8 +9280,8 @@
 
           // 2. Fallback "Next task" (`a.nav-btn-right` when no `.test-ex-nav-v2` bar) or Start/Continue button
           const nextBtn =
-            (!navBar ? findFallbackNextBtnRight(null, visitedSet, nowUrl) : null) ||
-            findNextOrStartButton(visitedSet, nowUrl);
+            (!navBar ? findFallbackNextBtnRight(null, bMemoryLookup, nowKeys.taskKey) : null) ||
+            findNextOrStartButton(bMemoryLookup, nowKeys.taskKey);
           if (nextBtn) {
             const res = await navigateToLink(
               nextBtn,
@@ -3911,7 +9293,7 @@
           }
 
           // 3. Unanswered task link in a test overview task list
-          const unansweredLink = findUnansweredTaskLink(visitedSet, nowUrl);
+          const unansweredLink = findUnansweredTaskLink(bMemoryLookup, nowKeys.taskKey);
           if (unansweredLink) {
             const res = await navigateToLink(
               unansweredLink,
@@ -3923,12 +9305,56 @@
           }
 
           // SPA safeguard: if submit already transitioned directly to a new task URL with an active form
-          if (submittedFromUrl && nowUrl !== submittedFromUrl && detectActiveTaskForm()) {
+          if (submittedFromUrl && nowUrl !== submittedFromUrl && detectActiveTaskPage()) {
             continue;
           }
 
           // 4. No unanswered tasks remain
           const solvedCount = bState.solvedCount || 0;
+          const failedList = Array.isArray(bState.failedTaskList) ? bState.failedTaskList : [];
+
+          if (failedList.length > 0) {
+            // NEVER auto-click Finish Test when any task failed!
+            const summaryHeadline = buildPartialFinishSummary(failedList);
+            const summaryDiag = failedList
+              .map(
+                (f) =>
+                  `№${f.pos || '?'} (${f.title || f.taskKey}): ${f.reasonCode}${f.message ? ` — ${f.message}` : ''}`
+              )
+              .join('\n');
+
+            await patchAutoRunState(
+              {
+                active: false,
+                phase: 'finished_with_errors',
+                statusText: summaryHeadline,
+                nextActionAt: 0,
+              },
+              { onlyIfActive: true }
+            );
+            await persistAnswerNote({
+              ts: Date.now(),
+              url: window.location.href,
+              ok: false,
+              providerName: '',
+              model: '',
+              explanation: '',
+              answers: [],
+              dragActions: [],
+              reorderActions: [],
+              failedFields: [],
+              error: `${summaryHeadline}\n${summaryDiag}`,
+            });
+            await logToBackground('error', summaryHeadline, summaryDiag);
+            showAlertBanner({
+              headline: summaryHeadline,
+              reasonLine: `РЕШЕНО ЗАДАНИЙ: ${solvedCount} • НЕ РЕШЕНО: ${failedList.length}`,
+              diagnostics: summaryDiag,
+              variant: 'error',
+            });
+            return;
+          }
+
           if (bSettings.autoFinishTest === true) {
             const finishBtn = findFinishTestButton();
             if (finishBtn) {
@@ -4031,6 +9457,9 @@
       if (isCardOpen && activeCardTab === 'log') {
         renderOutputLogBody(currentLogs);
       }
+      if (isSettingsOpen) {
+        renderSettingsLogs();
+      }
     }
     if (changes[LAST_ANSWER_NOTE_STORAGE_KEY]) {
       lastAnswerNote = normalizeAnswerNote(changes[LAST_ANSWER_NOTE_STORAGE_KEY].newValue);
@@ -4042,6 +9471,10 @@
       currentAutoRunSettings = normalizeAutoRunSettings(
         changes[AUTORUN_SETTINGS_STORAGE_KEY].newValue
       );
+      if (isSettingsOpen) {
+        renderSettingsAutoRunInputs(false);
+        renderSettingsAutoRunStatusOnly(Date.now());
+      }
     }
     if (changes[AUTORUN_STATE_STORAGE_KEY]) {
       const nextAutoRun = normalizeAutoRunState(changes[AUTORUN_STATE_STORAGE_KEY].newValue);
@@ -4049,6 +9482,32 @@
         autoRunAbortRequested = true;
       }
       renderAutoRunControls(nextAutoRun);
+    }
+    if (changes[SOLVED_TASKS_STORAGE_KEY]) {
+      solvedTasksByTest = normalizeSolvedMemoryMapLocal(changes[SOLVED_TASKS_STORAGE_KEY].newValue);
+      if (isSettingsOpen) {
+        renderSettingsSolvedMemorySummary();
+      }
+    }
+    if (changes[fetchedModelsStorageKey]) {
+      fetchedModelsByProvider = normalizeFetchedModelsMap(
+        changes[fetchedModelsStorageKey].newValue
+      );
+      if (isSettingsOpen && ui.spProviderForm && !ui.spProviderForm.classList.contains('yk-sp-hidden')) {
+        const curType = ui.spFormProviderType ? ui.spFormProviderType.value : 'gemini';
+        renderSettingsFormModelOptions(curType, {
+          filter: ui.spFormCustomModelInput ? ui.spFormCustomModelInput.value : '',
+          preferredValue: ui.spFormModelSelect ? ui.spFormModelSelect.value : '',
+        });
+      }
+    }
+    if (changes[SETTINGS_UI_STATE_STORAGE_KEY]) {
+      const nextUi = changes[SETTINGS_UI_STATE_STORAGE_KEY].newValue;
+      if (nextUi && typeof nextUi.activeTab === 'string' && VALID_SETTINGS_TABS.has(nextUi.activeTab)) {
+        if (nextUi.activeTab !== activeSettingsTab) {
+          setSettingsTab(nextUi.activeTab, false);
+        }
+      }
     }
   }
 
@@ -4070,6 +9529,12 @@
   }
 
   function handleKeyDown(event) {
+    // Ignore global shortcut while focused inside the on-page Settings Panel
+    if (ui.settingsPanel && typeof event.composedPath === 'function') {
+      if (event.composedPath().includes(ui.settingsPanel)) {
+        return;
+      }
+    }
     if (!event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) {
       return;
     }
@@ -4106,6 +9571,7 @@
       runAutoFill,
       runAutoRunLoop,
       mountWidget,
+      getTestAndTaskKeys,
     };
 
     schedulePageLoadAutoRun();

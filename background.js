@@ -31,6 +31,7 @@ import {
 
 import {
   PROVIDER_PRESETS,
+  callAnthropicCompatible,
   callProviderModel,
   fetchModelsForProvider,
 } from './providers.js';
@@ -43,9 +44,19 @@ const IMAGE_FETCH_RETRY_DELAY_MS = 300;
 const LAST_ANSWER_NOTE_STORAGE_KEY = 'qaLastAnswerNote';
 const AUTORUN_SETTINGS_STORAGE_KEY = 'qaAutoRunSettings';
 const AUTORUN_STATE_STORAGE_KEY = 'qaAutoRun';
+const SOLVED_TASKS_STORAGE_KEY = 'qaSolvedTasksByTest';
+const SOLVED_TASKS_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const AUTORUN_EXPIRE_MS = 2 * 60 * 60 * 1000; // 2 hours
 const AUTORUN_RPM_WINDOW_MS = 60000;
 const AUTORUN_RPM_KEEP_MS = 65000;
+
+const VOLATILE_TASK_QUERY_PARAMS = new Set([
+  'previousitemid',
+  'fromexerciseposition',
+  'fromdirection',
+  'edueventtype',
+  'c',
+]);
 
 export const DEFAULT_AUTORUN_SETTINGS = Object.freeze({
   minSec: 15,
@@ -53,6 +64,11 @@ export const DEFAULT_AUTORUN_SETTINGS = Object.freeze({
   maxPerMin: 4,
   stopOnFillError: true,
   autoFinishTest: false,
+  maxApiRetryRounds: 7,
+  baseRetryDelaySec: 30,
+  maxRetryDelaySec: 420,
+  retryBackoffMultiplier: 1.8,
+  skipUnsolvableTasks: true,
 });
 
 export const DEFAULT_AUTORUN_STATE = Object.freeze({
@@ -67,6 +83,9 @@ export const DEFAULT_AUTORUN_STATE = Object.freeze({
   visitedTaskUrls: [],
   lastSubmittedUrl: '',
   sameUrlRetries: 0,
+  apiRetryRound: 0,
+  lastAllApiError: '',
+  failedTaskList: [],
 });
 
 const VALID_AUTORUN_PHASES = new Set([
@@ -76,7 +95,9 @@ const VALID_AUTORUN_PHASES = new Set([
   'delay_wait',
   'submitting',
   'navigating',
+  'api_retry_wait',
   'finished',
+  'finished_with_errors',
   'stopped',
 ]);
 const BASE64_CHUNK_SIZE = 0x2000; // 8 KB chunks avoid call-stack overflow across engines
@@ -209,6 +230,7 @@ let budgetUpdateChain = Promise.resolve();
 let profilesUpdateChain = Promise.resolve();
 let logUpdateChain = Promise.resolve();
 let autoRunUpdateChain = Promise.resolve();
+let solvedMemoryUpdateChain = Promise.resolve();
 
 /**
  * In-memory registry of known profile API keys so log redaction always masks them
@@ -443,7 +465,7 @@ export function normalizeProfile(raw, index = 0, now = Date.now()) {
 
   const supportsVision =
     typeof src.supportsVision === 'boolean' ? src.supportsVision : preset.supportsVisionDefault;
-  const enabled = typeof src.enabled === 'boolean' ? src.enabled : true;
+  const enabled = src.enabled !== false;
 
   let status =
     typeof src.status === 'string' && VALID_PROFILE_STATUSES.has(src.status) ? src.status : 'idle';
@@ -490,11 +512,12 @@ export function normalizeProfile(raw, index = 0, now = Date.now()) {
 }
 
 /**
- * Normalize a `qaProfiles` store object and ensure `activeProfileId` is valid.
+ * Normalize a `qaProfiles` store object and ensure `activeProfileId` is valid
+ * (pointing ONLY to an enabled profile, or `""` when all profiles are disabled).
  *
  * @param {Record<string, unknown> | null | undefined} rawStore
  * @param {number} [now]
- * @returns {{ profiles: Array<Record<string, any>>, activeProfileId: string, expiredAnyCooldown: boolean }}
+ * @returns {{ profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean, expiredAnyCooldown: boolean }}
  */
 function normalizeProfilesStore(rawStore, now = Date.now()) {
   const src = rawStore && typeof rawStore === 'object' ? rawStore : {};
@@ -525,19 +548,19 @@ function normalizeProfilesStore(rawStore, now = Date.now()) {
     return normalized;
   });
 
+  const disableAutoSwitch = src.disableAutoSwitch === true;
   const rawActiveId = typeof src.activeProfileId === 'string' ? src.activeProfileId.trim() : '';
   let activeProfileId = '';
-  if (rawActiveId && profiles.some((p) => p.id === rawActiveId)) {
+  if (rawActiveId && profiles.some((p) => p.id === rawActiveId && p.enabled !== false)) {
     activeProfileId = rawActiveId;
   } else {
     const firstUsable =
-      profiles.find((p) => p.enabled && p.apiKey.length > 0) ||
-      profiles.find((p) => p.enabled) ||
-      profiles[0];
+      profiles.find((p) => p.enabled !== false && p.apiKey.length > 0) ||
+      profiles.find((p) => p.enabled !== false);
     activeProfileId = firstUsable ? firstUsable.id : '';
   }
 
-  return { profiles, activeProfileId, expiredAnyCooldown };
+  return { profiles, activeProfileId, disableAutoSwitch, expiredAnyCooldown };
 }
 
 /**
@@ -602,6 +625,7 @@ function buildMigratedProfilesStore(stored) {
     store: {
       profiles: [firstProfile],
       activeProfileId: firstProfile.id,
+      disableAutoSwitch: false,
     },
     migratedLegacy: hasLegacySettings && Boolean(apiKey),
   };
@@ -611,7 +635,7 @@ function buildMigratedProfilesStore(stored) {
  * Atomically load `qaProfiles` from `chrome.storage.local`, performing automatic one-time
  * migration from legacy `qaSettings` + `qaCustomPricing` when `qaProfiles` does not exist yet.
  *
- * @returns {Promise<{ profiles: Array<Record<string, any>>, activeProfileId: string }>}
+ * @returns {Promise<{ profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean }>}
  */
 export function ensureProfilesLoaded() {
   const runLoad = async () => {
@@ -639,9 +663,14 @@ export function ensureProfilesLoaded() {
       return store;
     }
 
-    const { profiles, activeProfileId, expiredAnyCooldown } = normalizeProfilesStore(rawProfiles);
-    const normalizedStore = { profiles, activeProfileId };
-    if (expiredAnyCooldown || rawProfiles.activeProfileId !== activeProfileId) {
+    const { profiles, activeProfileId, disableAutoSwitch, expiredAnyCooldown } =
+      normalizeProfilesStore(rawProfiles);
+    const normalizedStore = { profiles, activeProfileId, disableAutoSwitch };
+    if (
+      expiredAnyCooldown ||
+      rawProfiles.activeProfileId !== activeProfileId ||
+      rawProfiles.disableAutoSwitch !== disableAutoSwitch
+    ) {
       await chrome.storage.local.set({ [STORAGE_KEYS.PROFILES]: normalizedStore });
     }
     return normalizedStore;
@@ -657,8 +686,8 @@ export function ensureProfilesLoaded() {
  * Ensures one-time migration has occurred before applying `mutator(store)`.
  *
  * @template T
- * @param {(store: { profiles: Array<Record<string, any>>, activeProfileId: string }) => { changed?: boolean, value?: T } | void} mutator
- * @returns {Promise<{ store: { profiles: Array<Record<string, any>>, activeProfileId: string }, value: T | undefined }>}
+ * @param {(store: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean }) => { changed?: boolean, value?: T } | void} mutator
+ * @returns {Promise<{ store: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean }, value: T | undefined }>}
  */
 function mutateProfilesStore(mutator) {
   const runMutate = async () => {
@@ -681,8 +710,16 @@ function mutateProfilesStore(mutator) {
       mustPersist = true;
     } else {
       const normalized = normalizeProfilesStore(rawProfiles);
-      store = { profiles: normalized.profiles, activeProfileId: normalized.activeProfileId };
-      if (normalized.expiredAnyCooldown || rawProfiles.activeProfileId !== normalized.activeProfileId) {
+      store = {
+        profiles: normalized.profiles,
+        activeProfileId: normalized.activeProfileId,
+        disableAutoSwitch: normalized.disableAutoSwitch,
+      };
+      if (
+        normalized.expiredAnyCooldown ||
+        rawProfiles.activeProfileId !== normalized.activeProfileId ||
+        rawProfiles.disableAutoSwitch !== normalized.disableAutoSwitch
+      ) {
         mustPersist = true;
       }
     }
@@ -1710,7 +1747,7 @@ function getEnabledConfiguredProfiles(profiles) {
     return [];
   }
   return profiles.filter(
-    (p) => p && p.enabled === true && typeof p.apiKey === 'string' && p.apiKey.trim().length > 0
+    (p) => p && p.enabled !== false && typeof p.apiKey === 'string' && p.apiKey.trim().length > 0
   );
 }
 
@@ -1785,6 +1822,105 @@ function classifyGeneralFailureReason(httpStatus, errorMessage) {
   return 'Network error';
 }
 
+/**
+ * Determine whether a provider failure is temporarily recoverable (429, 5xx, timeout,
+ * network error, or parse error). HTTP 401/403 keys are NEVER marked recoverable.
+ *
+ * @param {number} httpStatus
+ * @param {string} errorMessage
+ * @returns {boolean}
+ */
+function isRecoverableProviderFailure(httpStatus, errorMessage) {
+  if (httpStatus === 401 || httpStatus === 403) {
+    return false;
+  }
+  if (httpStatus === 429) {
+    return true;
+  }
+  if (httpStatus >= 500 && httpStatus < 600) {
+    return true;
+  }
+  if (httpStatus === 0 || httpStatus === 200) {
+    return true;
+  }
+  if (/timed?\s*out|network|fetch|parse|json|rate\s*limit|overloaded|unavailable/i.test(errorMessage || '')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Build structured `failureMeta` for `RUN_ANALYSIS` failure responses.
+ *
+ * @param {Array<Record<string, any>>} enabledProfiles
+ * @param {Array<Record<string, any>>} eligibleProfiles
+ * @param {Array<{ profileId: string, httpStatus: number, recoverable: boolean }>} attemptedOutcomes
+ * @param {number} [now]
+ * @returns {{
+ *   allInvalid: boolean,
+ *   allRateLimited: boolean,
+ *   hasRecoverable: boolean,
+ *   earliestCooldownMs: number,
+ *   enabledCount: number,
+ *   invalidCount: number,
+ * }}
+ */
+function buildFailureMeta(enabledProfiles, eligibleProfiles, attemptedOutcomes = [], now = Date.now()) {
+  const enabledList = Array.isArray(enabledProfiles) ? enabledProfiles : [];
+  const eligibleList = Array.isArray(eligibleProfiles) && eligibleProfiles.length > 0
+    ? eligibleProfiles
+    : enabledList;
+
+  const enabledCount = enabledList.length;
+  const invalidCount = enabledList.filter((p) => p && p.status === 'invalid').length;
+
+  if (enabledCount === 0) {
+    return {
+      allInvalid: false,
+      allRateLimited: false,
+      hasRecoverable: false,
+      earliestCooldownMs: 0,
+      enabledCount: 0,
+      invalidCount: 0,
+    };
+  }
+
+  const allInvalid =
+    eligibleList.length > 0 && eligibleList.every((p) => p && p.status === 'invalid');
+
+  let earliestCooldownMs = 0;
+  for (const p of eligibleList) {
+    if (p && p.status === 'cooldown' && Number(p.cooldownUntil) > now) {
+      const rem = Math.max(0, Math.floor(Number(p.cooldownUntil) - now));
+      if (earliestCooldownMs === 0 || rem < earliestCooldownMs) {
+        earliestCooldownMs = rem;
+      }
+    }
+  }
+
+  const outcomes = Array.isArray(attemptedOutcomes) ? attemptedOutcomes : [];
+  const allRateLimited =
+    !allInvalid &&
+    ((outcomes.length > 0 && outcomes.every((o) => o && o.httpStatus === 429)) ||
+      (outcomes.length === 0 &&
+        eligibleList.length > 0 &&
+        eligibleList.every((p) => p && p.status === 'cooldown')));
+
+  const hasRecoverable =
+    !allInvalid &&
+    (outcomes.some((o) => Boolean(o && o.recoverable)) ||
+      eligibleList.some((p) => p && p.status === 'cooldown'));
+
+  return {
+    allInvalid,
+    allRateLimited,
+    hasRecoverable,
+    earliestCooldownMs,
+    enabledCount,
+    invalidCount,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Persistent Answer Note (`qaLastAnswerNote`)
 // ---------------------------------------------------------------------------
@@ -1842,7 +1978,7 @@ export async function saveLastAnswerNote(note) {
  */
 export async function handleRunAnalysis(payload, context = {}) {
   const switches = [];
-  let storeSnapshot = { profiles: [], activeProfileId: '' };
+  let storeSnapshot = { profiles: [], activeProfileId: '', disableAutoSwitch: false };
   let imageStats = { total: 0, attached: 0, failed: 0, errors: [] };
   const taskUrl =
     (payload && typeof payload.url === 'string' && payload.url.trim()) ||
@@ -1871,29 +2007,30 @@ export async function handleRunAnalysis(payload, context = {}) {
         error: errMsg,
         details: '',
         imageStats,
+        failureMeta: buildFailureMeta([], [], []),
         routeMeta: buildRouteMeta([], null, switches),
       };
     }
 
     // 1. Load & migrate multi-provider profiles from chrome.storage.local
     storeSnapshot = await ensureProfilesLoaded();
+    const isAutoSwitchDisabled = storeSnapshot.disableAutoSwitch === true;
+    const enabledAny = storeSnapshot.profiles.filter((p) => p && p.enabled !== false);
     const enabledWrapped = buildWrappedEnabledCandidates(
       storeSnapshot.profiles,
       storeSnapshot.activeProfileId
     );
 
-    if (enabledWrapped.length === 0) {
+    if (enabledAny.length === 0) {
       const noProviderMsg =
-        'No enabled provider profile with an API key is configured. Open the YaKlass QA Assistant popup to add or enable a provider.';
+        'Все API-провайдеры отключены. Включите хотя бы один в настройках.';
       await appendLog('error', noProviderMsg);
-      const fallbackActive =
-        storeSnapshot.profiles.find((p) => p.id === storeSnapshot.activeProfileId) || null;
       await saveLastAnswerNote({
         ts: Date.now(),
         url: taskUrl,
         ok: false,
-        providerName: fallbackActive?.name || '',
-        model: fallbackActive?.model || '',
+        providerName: '',
+        model: '',
         explanation: '',
         answers: [],
         dragActions: [],
@@ -1907,7 +2044,94 @@ export async function handleRunAnalysis(payload, context = {}) {
         error: noProviderMsg,
         details: '',
         imageStats,
-        routeMeta: buildRouteMeta(storeSnapshot.profiles, fallbackActive, switches),
+        failureMeta: {
+          enabledCount: 0,
+          allInvalid: false,
+          allRateLimited: false,
+          hasRecoverable: false,
+          earliestCooldownMs: 0,
+          invalidCount: 0,
+        },
+        routeMeta: buildRouteMeta(storeSnapshot.profiles, null, switches),
+      };
+    }
+
+    let lockedProfile = null;
+    if (isAutoSwitchDisabled) {
+      lockedProfile =
+        enabledAny.find((p) => p.id === storeSnapshot.activeProfileId) ||
+        enabledWrapped[0] ||
+        enabledAny[0] ||
+        null;
+
+      if (!lockedProfile || typeof lockedProfile.apiKey !== 'string' || !lockedProfile.apiKey.trim()) {
+        const missingKeyMsg = lockedProfile
+          ? `🔒 Auto-Switch отключён: у активного провайдера "${lockedProfile.name}" не указан API-ключ.`
+          : 'Все API-провайдеры отключены. Включите хотя бы один в настройках.';
+        await appendLog('error', missingKeyMsg);
+        const savedNote = await saveLastAnswerNote({
+          ts: Date.now(),
+          url: taskUrl,
+          ok: false,
+          providerName: lockedProfile?.name || '',
+          model: lockedProfile?.model || '',
+          explanation: '',
+          answers: [],
+          dragActions: [],
+          reorderActions: [],
+          failedFields: [],
+          imageStats,
+          error: missingKeyMsg,
+        });
+        return {
+          ok: false,
+          error: missingKeyMsg,
+          details: '',
+          imageStats,
+          note: savedNote,
+          failureMeta: {
+            enabledCount: enabledWrapped.length,
+            allInvalid: false,
+            allRateLimited: false,
+            hasRecoverable: false,
+            earliestCooldownMs: 0,
+            invalidCount: 0,
+          },
+          routeMeta: buildRouteMeta(storeSnapshot.profiles, lockedProfile, switches),
+        };
+      }
+    } else if (enabledWrapped.length === 0) {
+      const noProviderMsg =
+        'Все API-провайдеры отключены. Включите хотя бы один в настройках.';
+      await appendLog('error', noProviderMsg);
+      await saveLastAnswerNote({
+        ts: Date.now(),
+        url: taskUrl,
+        ok: false,
+        providerName: '',
+        model: '',
+        explanation: '',
+        answers: [],
+        dragActions: [],
+        reorderActions: [],
+        failedFields: [],
+        imageStats,
+        error: noProviderMsg,
+      });
+      return {
+        ok: false,
+        error: noProviderMsg,
+        details: '',
+        imageStats,
+        failureMeta: {
+          enabledCount: 0,
+          allInvalid: false,
+          allRateLimited: false,
+          hasRecoverable: false,
+          earliestCooldownMs: 0,
+          invalidCount: 0,
+        },
+        routeMeta: buildRouteMeta(storeSnapshot.profiles, null, switches),
       };
     }
 
@@ -1933,40 +2157,96 @@ export async function handleRunAnalysis(payload, context = {}) {
     const hasImages = resolvedImages.length > 0;
     const userPromptText = buildUserPromptText(payload, mediaResult);
 
-    // 3. Vision-aware candidate filtering
-    const hasAnyVisionProvider = enabledWrapped.some((p) => p.supportsVision !== false);
-    const sendImages = hasImages && hasAnyVisionProvider;
-
-    if (hasImages && !hasAnyVisionProvider) {
-      await appendLog(
-        'warn',
-        `No vision-capable provider is enabled; falling back to text-only mode (omitting ${resolvedImages.length} image(s)).`
-      );
-    }
-
-    const visionEligible = sendImages
-      ? enabledWrapped.filter((p) => p.supportsVision !== false)
-      : enabledWrapped;
-
-    // 4. Health & cooldown filtering (skip invalid / active cooldown unless no healthy candidates exist)
+    // 3. Vision-aware candidate filtering & Auto-Switch Lock handling
     const now = Date.now();
-    const healthyCandidates = visionEligible.filter(
-      (p) => p.status !== 'invalid' && !(p.cooldownUntil > now)
-    );
-    const hasHealthy = healthyCandidates.length > 0;
+    let sendImages = false;
+    let visionEligible = [];
+    let attemptList = [];
+    let hasHealthy = true;
 
-    let attemptList;
-    if (hasHealthy) {
-      attemptList = healthyCandidates;
-    } else {
-      // Fallback: try cooldown profiles first (wrapping order), then invalid profiles
-      const cooldownCandidates = visionEligible.filter((p) => p.status !== 'invalid');
-      const invalidCandidates = visionEligible.filter((p) => p.status === 'invalid');
-      attemptList = [...cooldownCandidates, ...invalidCandidates];
+    if (isAutoSwitchDisabled && lockedProfile) {
+      // Strictly 1-item candidate list: NEVER switch to another provider (not for errors, Vision, cooldown, or invalid).
+      if (hasImages && lockedProfile.supportsVision === false) {
+        sendImages = false;
+        await appendLog(
+          'warn',
+          `🔒 Auto-Switch LOCKED: ${lockedProfile.name} (${lockedProfile.model}) is text-only (supportsVision=false). Sending text-only without ${resolvedImages.length} image(s) instead of switching providers.`
+        );
+      } else {
+        sendImages = hasImages;
+      }
+      visionEligible = [lockedProfile];
+      attemptList = [lockedProfile];
+      hasHealthy = lockedProfile.status !== 'invalid' && !(lockedProfile.cooldownUntil > now);
       await appendLog(
-        'warn',
-        'All eligible providers are currently in cooldown or marked invalid; attempting fallback candidates.'
+        'info',
+        `🔒 Auto-Switch LOCKED: routing strictly to ${formatProfileLogTag(lockedProfile)} (no failover)`
       );
+    } else {
+      const hasAnyVisionProvider = enabledWrapped.some((p) => p.supportsVision !== false);
+      sendImages = hasImages && hasAnyVisionProvider;
+
+      if (hasImages && !hasAnyVisionProvider) {
+        await appendLog(
+          'warn',
+          `No vision-capable provider is enabled; falling back to text-only mode (omitting ${resolvedImages.length} image(s)).`
+        );
+      }
+
+      visionEligible = sendImages
+        ? enabledWrapped.filter((p) => p.supportsVision !== false)
+        : enabledWrapped;
+
+      // 4. Health & cooldown filtering (never hammer invalid 401/403 keys when cooldown/healthy exist or all are invalid)
+      const healthyCandidates = visionEligible.filter(
+        (p) => p.status !== 'invalid' && !(p.cooldownUntil > now)
+      );
+      hasHealthy = healthyCandidates.length > 0;
+
+      if (hasHealthy) {
+        attemptList = healthyCandidates;
+      } else {
+        const cooldownCandidates = visionEligible.filter((p) => p.status !== 'invalid');
+        if (cooldownCandidates.length > 0) {
+          attemptList = cooldownCandidates;
+          await appendLog(
+            'warn',
+            'All eligible providers are currently in cooldown; attempting cooldown fallback candidates (skipping invalid 401/403 keys).'
+          );
+        } else {
+          // Every eligible provider is marked invalid (401/403): do not hammer rejected keys
+          const allInvalidMsg =
+            'All enabled API keys are marked invalid (401/403). Check your keys or reset statuses in the popup.';
+          await appendLog('error', allInvalidMsg);
+          const fallbackActive =
+            enabledWrapped.find((p) => p.id === storeSnapshot.activeProfileId) ||
+            visionEligible[0] ||
+            null;
+          const savedNote = await saveLastAnswerNote({
+            ts: Date.now(),
+            url: taskUrl,
+            ok: false,
+            providerName: fallbackActive?.name || '',
+            model: fallbackActive?.model || '',
+            explanation: '',
+            answers: [],
+            dragActions: [],
+            reorderActions: [],
+            failedFields: [],
+            imageStats,
+            error: allInvalidMsg,
+          });
+          return {
+            ok: false,
+            error: allInvalidMsg,
+            details: '',
+            imageStats,
+            note: savedNote,
+            failureMeta: buildFailureMeta(enabledWrapped, visionEligible, [], now),
+            routeMeta: buildRouteMeta(storeSnapshot.profiles, fallbackActive, switches),
+          };
+        }
+      }
     }
 
     // Track skipped profiles in `enabledWrapped` so skip logs appear in natural traversal order
@@ -1974,6 +2254,9 @@ export async function handleRunAnalysis(payload, context = {}) {
     const attemptIdSet = new Set(attemptList.map((p) => p.id));
 
     const logSkippedBefore = async (targetProfileId) => {
+      if (isAutoSwitchDisabled) {
+        return;
+      }
       for (const cand of enabledWrapped) {
         if (targetProfileId && cand.id === targetProfileId) {
           break;
@@ -2006,6 +2289,7 @@ export async function handleRunAnalysis(payload, context = {}) {
     let lastErrorMessage = '';
     let lastRawError = '';
     let lastAttemptedProfile = null;
+    const attemptedOutcomes = [];
 
     for (let i = 0; i < attemptList.length; i++) {
       const p = attemptList[i];
@@ -2022,13 +2306,23 @@ export async function handleRunAnalysis(payload, context = {}) {
 
       let callResult;
       try {
-        callResult = await callProviderModel({
-          profile: p,
-          systemInstruction: SYSTEM_INSTRUCTION,
-          userPromptText,
-          images: sendImages ? resolvedImages : [],
-          responseSchema: RESPONSE_SCHEMA,
-        });
+        const profilePreset = PROVIDER_PRESETS[p.providerType];
+        if (profilePreset && profilePreset.protocol === 'anthropic') {
+          callResult = await callAnthropicCompatible(p, {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            userPromptText,
+            images: sendImages ? resolvedImages : [],
+            responseSchema: RESPONSE_SCHEMA,
+          });
+        } else {
+          callResult = await callProviderModel({
+            profile: p,
+            systemInstruction: SYSTEM_INSTRUCTION,
+            userPromptText,
+            images: sendImages ? resolvedImages : [],
+            responseSchema: RESPONSE_SCHEMA,
+          });
+        }
       } catch (err) {
         const message =
           err && err.message ? err.message : `Unexpected error calling ${p.name} (${p.model}).`;
@@ -2114,6 +2408,77 @@ export async function handleRunAnalysis(payload, context = {}) {
 
       lastErrorMessage = redactSecrets(errorMessage);
       lastRawError = rawErrorStr;
+      attemptedOutcomes.push({
+        profileId: p.id,
+        httpStatus,
+        recoverable: isRecoverableProviderFailure(httpStatus, errorMessage),
+      });
+
+      if (isAutoSwitchDisabled) {
+        const reason = classifyGeneralFailureReason(httpStatus, errorMessage);
+        const rawBodyLog = rawErrorStr
+          ? `HTTP ${httpStatus || 0}\n${rawErrorStr}`
+          : `HTTP ${httpStatus || 0}: ${lastErrorMessage}`;
+
+        await mutateProfilesStore((store) => {
+          const target = store.profiles.find((item) => item.id === p.id);
+          if (target) {
+            target.errorCount = (target.errorCount || 0) + 1;
+            target.lastError = shortMsg;
+            if (httpStatus === 429) {
+              const waitSec = retryAfterSec || DEFAULT_COOLDOWN_SEC;
+              target.status = 'cooldown';
+              target.cooldownUntil = Date.now() + waitSec * 1000;
+            } else if (httpStatus === 401 || httpStatus === 403) {
+              target.status = 'invalid';
+              target.cooldownUntil = 0;
+            }
+          }
+          return { changed: true };
+        });
+
+        await appendLog(
+          'error',
+          `🔒 [LOCKED] ${profileTag} failed (${reason}) — auto-switch disabled, returning exact error`,
+          rawBodyLog
+        );
+
+        const latestLockedStore = await ensureProfilesLoaded();
+        const lockedErrorSummary = `[LOCKED: ${p.name} / ${p.model}] (${reason}) ${lastErrorMessage}`;
+        const savedNote = await saveLastAnswerNote({
+          ts: Date.now(),
+          url: taskUrl,
+          ok: false,
+          providerName: p.name,
+          model: p.model,
+          explanation: '',
+          answers: [],
+          dragActions: [],
+          reorderActions: [],
+          failedFields: [],
+          imageStats,
+          error: lockedErrorSummary,
+        });
+        const latestLockedEnabled = getEnabledConfiguredProfiles(latestLockedStore.profiles);
+        const latestLockedProfile =
+          latestLockedStore.profiles.find((item) => item.id === p.id) || p;
+
+        return {
+          ok: false,
+          error: lockedErrorSummary,
+          details: rawBodyLog,
+          httpStatus,
+          imageStats,
+          note: savedNote,
+          failureMeta: buildFailureMeta(
+            latestLockedEnabled,
+            [latestLockedProfile],
+            attemptedOutcomes,
+            Date.now()
+          ),
+          routeMeta: buildRouteMeta(latestLockedStore.profiles, latestLockedProfile, switches),
+        };
+      }
 
       if (httpStatus === 429) {
         const waitSec = retryAfterSec || DEFAULT_COOLDOWN_SEC;
@@ -2216,6 +2581,10 @@ export async function handleRunAnalysis(payload, context = {}) {
     await logSkippedBefore(null);
 
     const latestStore = await ensureProfilesLoaded();
+    const latestEnabled = getEnabledConfiguredProfiles(latestStore.profiles);
+    const eligibleIdSet = new Set(visionEligible.map((p) => p.id));
+    const latestEligible = latestEnabled.filter((p) => eligibleIdSet.has(p.id));
+    const failureMeta = buildFailureMeta(latestEnabled, latestEligible, attemptedOutcomes, Date.now());
     const activeProfile =
       latestStore.profiles.find((item) => item.id === latestStore.activeProfileId) ||
       lastAttemptedProfile;
@@ -2246,6 +2615,7 @@ export async function handleRunAnalysis(payload, context = {}) {
       details: lastRawError,
       imageStats,
       note: savedNote,
+      failureMeta,
       routeMeta: buildRouteMeta(latestStore.profiles, activeProfile, switches),
     };
   } catch (err) {
@@ -2270,12 +2640,19 @@ export async function handleRunAnalysis(payload, context = {}) {
       imageStats,
       error: errMsg,
     });
+    const enabledSnapshot = getEnabledConfiguredProfiles(storeSnapshot.profiles);
     return {
       ok: false,
       error: errMsg,
       details: errDetails,
       imageStats,
       note: savedNote,
+      failureMeta: buildFailureMeta(
+        enabledSnapshot,
+        enabledSnapshot,
+        [{ profileId: fallbackActive?.id || '', httpStatus: 0, recoverable: true }],
+        Date.now()
+      ),
       routeMeta: buildRouteMeta(storeSnapshot.profiles, fallbackActive, switches),
     };
   }
@@ -2298,9 +2675,14 @@ export async function handleSetActiveProfile(profileId) {
     return { ok: false, error: 'Missing profileId for SET_ACTIVE_PROFILE.' };
   }
 
+  let disabledRefusal = false;
   const { store, value } = await mutateProfilesStore((s) => {
     const target = s.profiles.find((p) => p.id === targetId);
     if (!target) {
+      return { changed: false, value: null };
+    }
+    if (target.enabled === false) {
+      disabledRefusal = true;
       return { changed: false, value: null };
     }
     s.activeProfileId = target.id;
@@ -2309,6 +2691,10 @@ export async function handleSetActiveProfile(profileId) {
     target.lastError = '';
     return { changed: true, value: { ...target } };
   });
+
+  if (disabledRefusal) {
+    return { ok: false, error: 'Провайдер отключён — сначала включите его.' };
+  }
 
   if (!value) {
     return { ok: false, error: `Profile "${targetId}" was not found.` };
@@ -2330,18 +2716,21 @@ export async function handleSetActiveProfile(profileId) {
 /**
  * Cycle `activeProfileId` to the next enabled profile (wrapping around).
  * Prefers enabled profiles with a configured API key; falls back to all enabled profiles.
+ * Never selects a disabled profile. If 0 or 1 enabled profiles exist, refuses with a clear message.
  *
  * @returns {Promise<{ ok: true, profile: Record<string, any>, activeProfileId: string, routeMeta: Record<string, any> } | { ok: false, error: string }>}
  */
 export async function handleNextActiveProfile() {
+  let poolCount = 0;
   const { store, value } = await mutateProfilesStore((s) => {
     const enabledConfigured = getEnabledConfiguredProfiles(s.profiles);
     const pool =
       enabledConfigured.length > 0
         ? enabledConfigured
-        : s.profiles.filter((p) => p && p.enabled === true);
+        : s.profiles.filter((p) => p && p.enabled !== false);
 
-    if (pool.length === 0) {
+    poolCount = pool.length;
+    if (pool.length <= 1) {
       return { changed: false, value: null };
     }
 
@@ -2359,6 +2748,12 @@ export async function handleNextActiveProfile() {
     return { changed: true, value: { ...nextProfile } };
   });
 
+  if (poolCount === 0) {
+    return { ok: false, error: 'Все API-провайдеры отключены. Включите хотя бы один в настройках.' };
+  }
+  if (poolCount === 1) {
+    return { ok: false, error: 'Включён только один провайдер — некуда переключаться.' };
+  }
   if (!value) {
     return { ok: false, error: 'No enabled provider profiles available.' };
   }
@@ -2444,6 +2839,785 @@ export async function handleClearLogs() {
   return clearLogs();
 }
 
+/**
+ * Return provider configuration presets directly from `providers.js`.
+ *
+ * @returns {Promise<{ ok: true, presets: typeof PROVIDER_PRESETS }>}
+ */
+export async function handleGetProviderPresets() {
+  return {
+    ok: true,
+    presets: PROVIDER_PRESETS,
+    fetchedModelsStorageKey: STORAGE_KEYS.FETCHED_MODELS,
+  };
+}
+
+/**
+ * Generate a unique profile ID not currently present in `profiles`.
+ *
+ * @param {Array<Record<string, any>>} profiles
+ * @returns {string}
+ */
+function generateUniqueProfileId(profiles) {
+  const existingIds = new Set(
+    Array.isArray(profiles) ? profiles.map((p) => (p && typeof p.id === 'string' ? p.id : '')) : []
+  );
+  let candidate = '';
+  do {
+    candidate = `prof_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  } while (existingIds.has(candidate));
+  return candidate;
+}
+
+/**
+ * Create or update a provider profile atomically in `qaProfiles`.
+ * Preserves runtime stats (`status`, `cooldownUntil`, `lastError`, `successCount`, `errorCount`)
+ * on updates unless `apiKey`, `model`, or `baseUrl` changed.
+ *
+ * @param {Record<string, unknown> | null | undefined} rawProfile
+ * @returns {Promise<{ ok: true, qaProfiles: { profiles: Array<Record<string, any>>, activeProfileId: string } } | { ok: false, error: string }>}
+ */
+export async function handleUpsertProfile(rawProfile) {
+  if (!rawProfile || typeof rawProfile !== 'object') {
+    return { ok: false, error: 'Missing or invalid profile object.' };
+  }
+
+  const rawApiKey = typeof rawProfile.apiKey === 'string' ? rawProfile.apiKey.trim() : '';
+  const rawModel = typeof rawProfile.model === 'string' ? rawProfile.model.trim() : '';
+
+  if (!rawApiKey) {
+    return { ok: false, error: 'API key is required.' };
+  }
+  if (!rawModel) {
+    return { ok: false, error: 'Model ID is required.' };
+  }
+
+  const rawId = typeof rawProfile.id === 'string' ? rawProfile.id.trim() : '';
+  let action = 'added';
+  let savedProfile = null;
+
+  const { store } = await mutateProfilesStore((s) => {
+    const existingIdx = rawId ? s.profiles.findIndex((p) => p.id === rawId) : -1;
+
+    if (existingIdx >= 0) {
+      action = 'updated';
+      const existing = s.profiles[existingIdx];
+      const hasField = (key) => Object.prototype.hasOwnProperty.call(rawProfile, key);
+
+      const normalized = normalizeProfile(
+        {
+          id: existing.id,
+          name: hasField('name') ? rawProfile.name : existing.name,
+          providerType: hasField('providerType') ? rawProfile.providerType : existing.providerType,
+          baseUrl: hasField('baseUrl') ? rawProfile.baseUrl : existing.baseUrl,
+          apiKey: rawApiKey,
+          model: rawModel,
+          reasoningLevel: hasField('reasoningLevel')
+            ? rawProfile.reasoningLevel
+            : existing.reasoningLevel,
+          supportsVision: hasField('supportsVision')
+            ? rawProfile.supportsVision
+            : existing.supportsVision,
+          enabled: hasField('enabled') ? rawProfile.enabled : existing.enabled,
+          pricing: hasField('pricing') ? rawProfile.pricing : existing.pricing,
+          status: existing.status,
+          cooldownUntil: existing.cooldownUntil,
+          lastError: existing.lastError,
+          successCount: existing.successCount,
+          errorCount: existing.errorCount,
+        },
+        existingIdx
+      );
+
+      const credentialsOrTargetChanged =
+        normalized.apiKey !== existing.apiKey ||
+        normalized.model !== existing.model ||
+        normalized.baseUrl !== existing.baseUrl;
+
+      if (credentialsOrTargetChanged) {
+        normalized.status = 'idle';
+        normalized.cooldownUntil = 0;
+        normalized.lastError = '';
+      }
+
+      s.profiles[existingIdx] = normalized;
+      savedProfile = normalized;
+      return { changed: true };
+    }
+
+    action = 'added';
+    const newId =
+      rawId && !s.profiles.some((p) => p.id === rawId)
+        ? rawId
+        : generateUniqueProfileId(s.profiles);
+
+    const newProfile = normalizeProfile(
+      {
+        ...rawProfile,
+        id: newId,
+        apiKey: rawApiKey,
+        model: rawModel,
+        status: 'idle',
+        cooldownUntil: 0,
+        lastError: '',
+        successCount: 0,
+        errorCount: 0,
+      },
+      s.profiles.length
+    );
+
+    s.profiles.push(newProfile);
+
+    const hasValidActive =
+      Boolean(s.activeProfileId) &&
+      s.profiles.some((p) => p.id === s.activeProfileId && p.enabled !== false);
+    if (!hasValidActive && newProfile.enabled !== false) {
+      s.activeProfileId = newProfile.id;
+    }
+
+    savedProfile = newProfile;
+    return { changed: true };
+  });
+
+  if (savedProfile) {
+    const verb = action === 'updated' ? 'Updated' : 'Added';
+    await appendLog('info', `${verb} profile ${formatProfileLogTag(savedProfile)}`);
+  }
+
+  return {
+    ok: true,
+    qaProfiles: store,
+  };
+}
+
+/**
+ * Delete a profile by ID and reassign `activeProfileId` if needed.
+ *
+ * @param {string} profileId
+ * @returns {Promise<{ ok: true, qaProfiles: { profiles: Array<Record<string, any>>, activeProfileId: string } } | { ok: false, error: string }>}
+ */
+export async function handleDeleteProfile(profileId) {
+  const targetId = typeof profileId === 'string' ? profileId.trim() : '';
+  if (!targetId) {
+    return { ok: false, error: 'Missing profileId for DELETE_PROFILE.' };
+  }
+
+  let removed = null;
+  const { store } = await mutateProfilesStore((s) => {
+    const idx = s.profiles.findIndex((p) => p.id === targetId);
+    if (idx === -1) {
+      return { changed: false };
+    }
+
+    removed = s.profiles[idx];
+    s.profiles.splice(idx, 1);
+
+    if (s.activeProfileId === targetId) {
+      const nextActive =
+        s.profiles.find((p) => p.enabled !== false && p.apiKey.length > 0) ||
+        s.profiles.find((p) => p.enabled !== false) ||
+        null;
+      s.activeProfileId = nextActive ? nextActive.id : '';
+    }
+
+    return { changed: true };
+  });
+
+  if (!removed) {
+    return { ok: false, error: `Profile "${targetId}" was not found.` };
+  }
+
+  await appendLog('info', `Deleted profile ${formatProfileLogTag(removed)}`);
+
+  return {
+    ok: true,
+    qaProfiles: store,
+  };
+}
+
+/**
+ * Swap a profile with its neighbor (`"up"` or `"down"`) to adjust failover priority order.
+ *
+ * @param {string} profileId
+ * @param {'up' | 'down'} direction
+ * @returns {Promise<{ ok: true, qaProfiles: { profiles: Array<Record<string, any>>, activeProfileId: string } } | { ok: false, error: string }>}
+ */
+export async function handleMoveProfile(profileId, direction) {
+  const targetId = typeof profileId === 'string' ? profileId.trim() : '';
+  if (!targetId) {
+    return { ok: false, error: 'Missing profileId for MOVE_PROFILE.' };
+  }
+  if (direction !== 'up' && direction !== 'down') {
+    return { ok: false, error: 'Invalid direction for MOVE_PROFILE; expected "up" or "down".' };
+  }
+
+  let found = false;
+  const { store } = await mutateProfilesStore((s) => {
+    const idx = s.profiles.findIndex((p) => p.id === targetId);
+    if (idx === -1) {
+      return { changed: false };
+    }
+    found = true;
+
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (swapIdx < 0 || swapIdx >= s.profiles.length) {
+      return { changed: false };
+    }
+
+    const temp = s.profiles[idx];
+    s.profiles[idx] = s.profiles[swapIdx];
+    s.profiles[swapIdx] = temp;
+    return { changed: true };
+  });
+
+  if (!found) {
+    return { ok: false, error: `Profile "${targetId}" was not found.` };
+  }
+
+  return {
+    ok: true,
+    qaProfiles: store,
+  };
+}
+
+/**
+ * Enable or disable a profile. If disabling the active profile, switch `activeProfileId`
+ * to the next enabled profile (or `""` if none remain enabled), and log clearly.
+ *
+ * @param {string} profileId
+ * @param {boolean} enabled
+ * @returns {Promise<{ ok: true, qaProfiles: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean } } | { ok: false, error: string }>}
+ */
+export async function handleSetProfileEnabled(profileId, enabled) {
+  const targetId = typeof profileId === 'string' ? profileId.trim() : '';
+  if (!targetId) {
+    return { ok: false, error: 'Missing profileId for SET_PROFILE_ENABLED.' };
+  }
+
+  const nextEnabled = Boolean(enabled);
+  let found = false;
+  let targetTag = '';
+  let wasActive = false;
+  let replacementTag = '';
+
+  const { store } = await mutateProfilesStore((s) => {
+    const target = s.profiles.find((p) => p.id === targetId);
+    if (!target) {
+      return { changed: false };
+    }
+    found = true;
+    targetTag = formatProfileLogTag(target);
+    target.enabled = nextEnabled;
+
+    if (!nextEnabled && s.activeProfileId === target.id) {
+      wasActive = true;
+      const replacement =
+        s.profiles.find((p) => p.enabled !== false && p.id !== target.id && p.apiKey.length > 0) ||
+        s.profiles.find((p) => p.enabled !== false && p.id !== target.id) ||
+        null;
+      if (replacement) {
+        s.activeProfileId = replacement.id;
+        replacementTag = formatProfileLogTag(replacement);
+      } else {
+        s.activeProfileId = '';
+      }
+    } else if (nextEnabled && !s.activeProfileId) {
+      s.activeProfileId = target.id;
+      replacementTag = targetTag;
+    }
+
+    return { changed: true };
+  });
+
+  if (!found) {
+    return { ok: false, error: `Profile "${targetId}" was not found.` };
+  }
+
+  if (nextEnabled) {
+    await appendLog(
+      'info',
+      `Enabled provider ${targetTag}${replacementTag === targetTag ? ' (set as active)' : ''}`
+    );
+  } else if (wasActive) {
+    await appendLog(
+      'info',
+      replacementTag
+        ? `Disabled active provider ${targetTag} -> switched active to ${replacementTag}`
+        : `Disabled active provider ${targetTag} (no enabled providers remain)`
+    );
+  } else {
+    await appendLog('info', `Disabled provider ${targetTag}`);
+  }
+
+  return {
+    ok: true,
+    qaProfiles: store,
+  };
+}
+
+/**
+ * Enable or disable auto-switch/failover lock (`qaProfiles.disableAutoSwitch`).
+ *
+ * @param {boolean} disabled
+ * @returns {Promise<{ ok: true, qaProfiles: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean } }>}
+ */
+export async function handleSetAutoSwitchDisabled(disabled) {
+  const nextDisabled = Boolean(disabled);
+  const { store } = await mutateProfilesStore((s) => {
+    s.disableAutoSwitch = nextDisabled;
+    return { changed: true };
+  });
+
+  const active = store.profiles.find((p) => p.id === store.activeProfileId) || null;
+  await appendLog(
+    'info',
+    nextDisabled
+      ? `🔒 Auto-Switch LOCKED${active ? ` on ${active.name} (${active.model})` : ''} — test mode enabled`
+      : '🔓 Auto-Switch UNLOCKED — normal multi-provider failover enabled'
+  );
+
+  return {
+    ok: true,
+    qaProfiles: store,
+  };
+}
+
+/**
+ * Solo mode: enable ONLY the target `profileId`, disable ALL other profiles,
+ * set `activeProfileId = profileId`, and clear cooldown/status/lastError on the target.
+ *
+ * @param {string} profileId
+ * @returns {Promise<{ ok: true, qaProfiles: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean } } | { ok: false, error: string }>}
+ */
+export async function handleSoloProfile(profileId) {
+  const targetId = typeof profileId === 'string' ? profileId.trim() : '';
+  if (!targetId) {
+    return { ok: false, error: 'Missing profileId for SOLO_PROFILE.' };
+  }
+
+  let targetName = '';
+  const { store } = await mutateProfilesStore((s) => {
+    const target = s.profiles.find((p) => p.id === targetId);
+    if (!target) {
+      return { changed: false };
+    }
+    targetName = target.name || target.id;
+    for (const p of s.profiles) {
+      if (p.id === targetId) {
+        p.enabled = true;
+        p.cooldownUntil = 0;
+        p.status = 'idle';
+        p.lastError = '';
+      } else {
+        p.enabled = false;
+      }
+    }
+    s.activeProfileId = targetId;
+    return { changed: true };
+  });
+
+  if (!targetName) {
+    return { ok: false, error: `Profile "${targetId}" was not found.` };
+  }
+
+  await appendLog('info', `Solo mode: only ${targetName} enabled`);
+
+  return {
+    ok: true,
+    qaProfiles: store,
+  };
+}
+
+/**
+ * Enable ALL provider profiles and ensure `activeProfileId` points to a valid enabled profile.
+ *
+ * @returns {Promise<{ ok: true, qaProfiles: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean } }>}
+ */
+export async function handleEnableAllProfiles() {
+  const { store } = await mutateProfilesStore((s) => {
+    for (const p of s.profiles) {
+      p.enabled = true;
+    }
+    const hasValidActive =
+      Boolean(s.activeProfileId) && s.profiles.some((p) => p.id === s.activeProfileId);
+    if (!hasValidActive) {
+      const firstUsable = s.profiles.find((p) => p.apiKey.length > 0) || s.profiles[0] || null;
+      s.activeProfileId = firstUsable ? firstUsable.id : '';
+    }
+    return { changed: true };
+  });
+
+  await appendLog('info', `Enabled all ${store.profiles.length} provider profile(s).`);
+
+  return {
+    ok: true,
+    qaProfiles: store,
+  };
+}
+
+/**
+ * Atomically update `qaBudget` in `chrome.storage.local`, preserving all existing field names.
+ * If `resetSpent === true`, zeroes spent/request/lastCost counters cleanly.
+ * Otherwise validates and updates any provided numeric `remaining` / `maxBudget` values.
+ *
+ * @param {{ remaining?: unknown, maxBudget?: unknown, resetSpent?: unknown }} [payload]
+ * @returns {Promise<{ ok: true, qaBudget: Record<string, any> } | { ok: false, error: string }>}
+ */
+export function handleUpdateBudget(payload = {}) {
+  const resetSpent = payload && payload.resetSpent === true;
+  const hasRemaining =
+    payload && payload.remaining !== undefined && payload.remaining !== null && payload.remaining !== '';
+  const hasMaxBudget =
+    payload && payload.maxBudget !== undefined && payload.maxBudget !== null && payload.maxBudget !== '';
+
+  let nextRemainingVal;
+  let nextMaxBudgetVal;
+
+  if (!resetSpent) {
+    if (hasRemaining) {
+      if (typeof payload.remaining === 'boolean') {
+        return Promise.resolve({ ok: false, error: 'Budget "remaining" must be a finite number >= 0.' });
+      }
+      const num = Number(payload.remaining);
+      if (!Number.isFinite(num) || num < 0) {
+        return Promise.resolve({ ok: false, error: 'Budget "remaining" must be a finite number >= 0.' });
+      }
+      nextRemainingVal = num;
+    }
+    if (hasMaxBudget) {
+      if (typeof payload.maxBudget === 'boolean') {
+        return Promise.resolve({ ok: false, error: 'Budget "maxBudget" must be a finite number >= 0.' });
+      }
+      const num = Number(payload.maxBudget);
+      if (!Number.isFinite(num) || num < 0) {
+        return Promise.resolve({ ok: false, error: 'Budget "maxBudget" must be a finite number >= 0.' });
+      }
+      nextMaxBudgetVal = num;
+    }
+  }
+
+  const runUpdate = async () => {
+    const stored = (await chrome.storage.local.get([STORAGE_KEYS.BUDGET])) || {};
+    const current = normalizeBudgetRecord(stored[STORAGE_KEYS.BUDGET]);
+
+    let updated;
+    if (resetSpent) {
+      updated = normalizeBudgetRecord({
+        ...current,
+        totalSpent: 0,
+        totalSpentUsd: 0,
+        requestCount: 0,
+        lastCost: 0,
+        lastRequestCostUsd: 0,
+        lastRequestUnknownPricing: false,
+      });
+    } else {
+      const nextRemaining =
+        nextRemainingVal !== undefined ? nextRemainingVal : current.remaining;
+      const nextTotalBudget =
+        nextMaxBudgetVal !== undefined ? nextMaxBudgetVal : current.totalBudget;
+      updated = normalizeBudgetRecord({
+        ...current,
+        remaining: nextRemaining,
+        totalBudget: nextTotalBudget,
+        totalBudgetUsd: nextTotalBudget,
+      });
+    }
+
+    await chrome.storage.local.set({ [STORAGE_KEYS.BUDGET]: updated });
+    return {
+      ok: true,
+      qaBudget: updated,
+    };
+  };
+
+  const next = budgetUpdateChain.then(runUpdate, runUpdate);
+  budgetUpdateChain = next.catch(() => {});
+  return next;
+}
+
+/**
+ * Reset `status = "idle"` and `cooldownUntil = 0` ONLY on profiles whose status is `"cooldown"`.
+ * NEVER resets `"invalid"` (401/403) profiles automatically.
+ *
+ * @param {number} [round]
+ * @param {number} [maxRounds]
+ * @returns {Promise<{ ok: true, clearedCount: number, profiles: Array<Record<string, any>>, activeProfileId: string }>}
+ */
+export async function handlePrepareApiRetryRound(round, maxRounds) {
+  let clearedCount = 0;
+  const { store } = await mutateProfilesStore((s) => {
+    for (const p of s.profiles) {
+      if (p && p.enabled !== false && p.status === 'cooldown') {
+        p.status = 'idle';
+        p.cooldownUntil = 0;
+        clearedCount++;
+      }
+    }
+    return { changed: clearedCount > 0 };
+  });
+
+  const roundNum = Number.isFinite(Number(round)) && Number(round) > 0 ? Math.floor(Number(round)) : 0;
+  const maxNum =
+    Number.isFinite(Number(maxRounds)) && Number(maxRounds) > 0 ? Math.floor(Number(maxRounds)) : 0;
+  const roundLabel = roundNum && maxNum ? `${roundNum}/${maxNum}` : roundNum ? `${roundNum}` : 'next';
+
+  await appendLog(
+    'warn',
+    `Starting API retry round ${roundLabel} (cooldowns cleared for temporary errors)`
+  );
+
+  return {
+    ok: true,
+    clearedCount,
+    profiles: store.profiles,
+    activeProfileId: store.activeProfileId,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Task Keys & Persistent Per-Test Solved/Failed Memory (`qaSolvedTasksByTest`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse a YaKlass URL into canonical `{ testKey, taskKey, exercisePosition }`,
+ * stripping volatile navigation query params.
+ *
+ * @param {string} urlStr
+ * @param {string} [baseHref]
+ * @returns {{ testKey: string, taskKey: string, exercisePosition: string }}
+ */
+export function getTestAndTaskKeys(urlStr, baseHref = 'https://www.yaklass.ru/') {
+  let parsed;
+  try {
+    const fallbackBase =
+      typeof location !== 'undefined' && location && location.href ? location.href : baseHref;
+    parsed = new URL(String(urlStr || ''), fallbackBase);
+  } catch {
+    const safeRaw = String(urlStr || '').trim() || '/';
+    return {
+      testKey: `path:${safeRaw}`,
+      taskKey: `path:${safeRaw}:url:${safeRaw}?`,
+      exercisePosition: '',
+    };
+  }
+
+  const sp = parsed.searchParams;
+  const pathname = parsed.pathname || '/';
+
+  // testKey priority
+  const testResultId = (sp.get('testResultId') || '').trim();
+  const tvMatch = pathname.match(/\/tv-([^/]+)/i);
+  const workId = (sp.get('testWorkId') || sp.get('workId') || '').trim();
+
+  let testKey;
+  if (testResultId) {
+    testKey = `test:${testResultId}`;
+  } else if (tvMatch && tvMatch[1]) {
+    testKey = `tv:${tvMatch[1]}`;
+  } else if (workId) {
+    testKey = `work:${workId}`;
+  } else {
+    testKey = `path:${pathname.replace(/\/te\/?$/i, '')}`;
+  }
+
+  // taskKey priority (strip volatile params)
+  const exercisePosition = (sp.get('exercisePosition') || '').trim();
+  const explicitTaskId = (
+    sp.get('taskId') ||
+    sp.get('itemId') ||
+    sp.get('exerciseId') ||
+    ''
+  ).trim();
+
+  let taskKey;
+  if (exercisePosition) {
+    taskKey = `${testKey}:pos:${exercisePosition}`;
+  } else if (explicitTaskId) {
+    taskKey = `${testKey}:id:${explicitTaskId}`;
+  } else {
+    const remainingEntries = [];
+    for (const [k, v] of sp.entries()) {
+      if (VOLATILE_TASK_QUERY_PARAMS.has(k.toLowerCase())) {
+        continue;
+      }
+      remainingEntries.push([k, v]);
+    }
+    remainingEntries.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+    const sortedQuery = remainingEntries
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+      .join('&');
+    taskKey = `${testKey}:url:${pathname}?${sortedQuery}`;
+  }
+
+  return { testKey, taskKey, exercisePosition };
+}
+
+function normalizeSolvedMemoryMap(rawMap, now = Date.now()) {
+  const src = rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap) ? rawMap : {};
+  const cleaned = {};
+  for (const [testKey, rawEntry] of Object.entries(src)) {
+    if (!testKey || !rawEntry || typeof rawEntry !== 'object') continue;
+    const updatedAt = Number(rawEntry.updatedAt) || 0;
+    if (updatedAt > 0 && now - updatedAt > SOLVED_TASKS_TTL_MS) {
+      continue;
+    }
+    const solved =
+      rawEntry.solved && typeof rawEntry.solved === 'object' && !Array.isArray(rawEntry.solved)
+        ? { ...rawEntry.solved }
+        : {};
+    const failed =
+      rawEntry.failed && typeof rawEntry.failed === 'object' && !Array.isArray(rawEntry.failed)
+        ? { ...rawEntry.failed }
+        : {};
+    cleaned[testKey] = {
+      solved,
+      failed,
+      updatedAt: updatedAt || now,
+    };
+  }
+  return cleaned;
+}
+
+function mutateSolvedMemory(mutator) {
+  const runMutate = async () => {
+    const now = Date.now();
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+      const mem = {};
+      const out = typeof mutator === 'function' ? mutator(mem, now) : {};
+      return { map: mem, value: out && out.value };
+    }
+    const stored = (await chrome.storage.local.get([SOLVED_TASKS_STORAGE_KEY])) || {};
+    const map = normalizeSolvedMemoryMap(stored[SOLVED_TASKS_STORAGE_KEY], now);
+    const outcome = (typeof mutator === 'function' ? mutator(map, now) : null) || {};
+    if (outcome.changed !== false) {
+      await chrome.storage.local.set({ [SOLVED_TASKS_STORAGE_KEY]: map });
+    }
+    return { map, value: outcome.value };
+  };
+
+  const next = solvedMemoryUpdateChain.then(runMutate, runMutate);
+  solvedMemoryUpdateChain = next.catch(() => {});
+  return next;
+}
+
+export async function handleClearSolvedMemory(testKey = '') {
+  const key = typeof testKey === 'string' ? testKey.trim() : '';
+  await mutateSolvedMemory((map) => {
+    if (key) {
+      delete map[key];
+    } else {
+      for (const k of Object.keys(map)) {
+        delete map[k];
+      }
+    }
+    return { changed: true };
+  });
+
+  await appendLog(
+    'info',
+    key ? `Cleared solved task memory for ${key}` : 'Cleared all solved task memory'
+  );
+  return { ok: true };
+}
+
+export async function handleGetSolvedMemory(testKey = '') {
+  const key = typeof testKey === 'string' ? testKey.trim() : '';
+  const { map } = await mutateSolvedMemory(() => ({ changed: false }));
+  const testMemory = key && map[key] ? map[key] : { solved: {}, failed: {}, updatedAt: 0 };
+  return { ok: true, testMemory, allMemory: map };
+}
+
+export async function handleRecordSolvedTask(payload = {}) {
+  const testKey = typeof payload.testKey === 'string' ? payload.testKey.trim() : '';
+  const taskKey = typeof payload.taskKey === 'string' ? payload.taskKey.trim() : '';
+  if (!testKey || !taskKey) {
+    return { ok: false, error: 'Missing testKey or taskKey' };
+  }
+  const { value } = await mutateSolvedMemory((map, now) => {
+    if (!map[testKey]) {
+      map[testKey] = { solved: {}, failed: {}, updatedAt: now };
+    }
+    const record = {
+      pos: String(payload.pos ?? ''),
+      title: String(payload.title ?? '').slice(0, 200),
+      solvedAt: Number(payload.solvedAt) || now,
+      via: String(payload.via || 'autorun_submit'),
+    };
+    map[testKey].solved[taskKey] = record;
+    if (map[testKey].failed && map[testKey].failed[taskKey]) {
+      delete map[testKey].failed[taskKey];
+    }
+    map[testKey].updatedAt = now;
+    return { changed: true, value: map[testKey] };
+  });
+  return { ok: true, testMemory: value };
+}
+
+export async function handleRecordFailedTask(payload = {}) {
+  const testKey = typeof payload.testKey === 'string' ? payload.testKey.trim() : '';
+  const taskKey = typeof payload.taskKey === 'string' ? payload.taskKey.trim() : '';
+  if (!testKey || !taskKey) {
+    return { ok: false, error: 'Missing testKey or taskKey' };
+  }
+  const { value } = await mutateSolvedMemory((map, now) => {
+    if (!map[testKey]) {
+      map[testKey] = { solved: {}, failed: {}, updatedAt: now };
+    }
+    const record = {
+      pos: String(payload.pos ?? ''),
+      title: String(payload.title ?? '').slice(0, 200),
+      reasonCode: String(payload.reasonCode || 'EXTRACTION_FAILED'),
+      message: redactSecrets(String(payload.message || '')).slice(0, 500),
+      failedAt: Number(payload.failedAt) || now,
+    };
+    map[testKey].failed[taskKey] = record;
+    map[testKey].updatedAt = now;
+    return { changed: true, value: map[testKey] };
+  });
+  return { ok: true, testMemory: value };
+}
+
+export async function handleSyncSolvedTasks(payload = {}) {
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  if (items.length === 0) {
+    return handleGetSolvedMemory(payload.testKey || '');
+  }
+  const primaryTestKey = typeof payload.testKey === 'string' ? payload.testKey.trim() : '';
+  const { map } = await mutateSolvedMemory((mem, now) => {
+    let changed = false;
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const tKey = typeof item.testKey === 'string' ? item.testKey.trim() : primaryTestKey;
+      const kKey = typeof item.taskKey === 'string' ? item.taskKey.trim() : '';
+      if (!tKey || !kKey) continue;
+      if (!mem[tKey]) {
+        mem[tKey] = { solved: {}, failed: {}, updatedAt: now };
+      }
+      if (!mem[tKey].solved[kKey]) {
+        mem[tKey].solved[kKey] = {
+          pos: String(item.pos ?? ''),
+          title: String(item.title ?? '').slice(0, 200),
+          solvedAt: now,
+          via: String(item.via || 'dom_is_answered'),
+        };
+        if (mem[tKey].failed && mem[tKey].failed[kKey]) {
+          delete mem[tKey].failed[kKey];
+        }
+        mem[tKey].updatedAt = now;
+        changed = true;
+      }
+    }
+    return { changed };
+  });
+
+  const testMemory =
+    primaryTestKey && map[primaryTestKey]
+      ? map[primaryTestKey]
+      : { solved: {}, failed: {}, updatedAt: 0 };
+  return { ok: true, testMemory };
+}
+
 // ---------------------------------------------------------------------------
 // Auto-Run (Autopilot) Storage Normalization, RPM Rate Limiter & Controls
 // ---------------------------------------------------------------------------
@@ -2492,12 +3666,65 @@ export function normalizeAutoRunSettings(raw) {
       ? src.autoFinishTest
       : DEFAULT_AUTORUN_SETTINGS.autoFinishTest;
 
+  const hasMaxRetries =
+    src.maxApiRetryRounds !== undefined &&
+    src.maxApiRetryRounds !== null &&
+    src.maxApiRetryRounds !== '' &&
+    typeof src.maxApiRetryRounds !== 'boolean';
+  const rawMaxRetries = hasMaxRetries ? Number(src.maxApiRetryRounds) : NaN;
+  const maxApiRetryRounds = Number.isFinite(rawMaxRetries)
+    ? Math.min(15, Math.max(1, Math.floor(rawMaxRetries)))
+    : DEFAULT_AUTORUN_SETTINGS.maxApiRetryRounds;
+
+  const hasBaseDelay =
+    src.baseRetryDelaySec !== undefined &&
+    src.baseRetryDelaySec !== null &&
+    src.baseRetryDelaySec !== '' &&
+    typeof src.baseRetryDelaySec !== 'boolean';
+  const rawBaseDelay = hasBaseDelay ? Number(src.baseRetryDelaySec) : NaN;
+  const baseRetryDelaySec = Number.isFinite(rawBaseDelay)
+    ? Math.min(300, Math.max(5, Math.round(rawBaseDelay)))
+    : DEFAULT_AUTORUN_SETTINGS.baseRetryDelaySec;
+
+  const hasMaxDelay =
+    src.maxRetryDelaySec !== undefined &&
+    src.maxRetryDelaySec !== null &&
+    src.maxRetryDelaySec !== '' &&
+    typeof src.maxRetryDelaySec !== 'boolean';
+  const rawMaxDelay = hasMaxDelay ? Number(src.maxRetryDelaySec) : NaN;
+  const maxRetryDelaySec = Math.max(
+    baseRetryDelaySec,
+    Number.isFinite(rawMaxDelay)
+      ? Math.min(1800, Math.max(30, Math.round(rawMaxDelay)))
+      : DEFAULT_AUTORUN_SETTINGS.maxRetryDelaySec
+  );
+
+  const hasMult =
+    src.retryBackoffMultiplier !== undefined &&
+    src.retryBackoffMultiplier !== null &&
+    src.retryBackoffMultiplier !== '' &&
+    typeof src.retryBackoffMultiplier !== 'boolean';
+  const rawMult = hasMult ? Number(src.retryBackoffMultiplier) : NaN;
+  const retryBackoffMultiplier = Number.isFinite(rawMult)
+    ? Math.round(Math.min(5, Math.max(1, rawMult)) * 100) / 100
+    : DEFAULT_AUTORUN_SETTINGS.retryBackoffMultiplier;
+
+  const skipUnsolvableTasks =
+    typeof src.skipUnsolvableTasks === 'boolean'
+      ? src.skipUnsolvableTasks
+      : DEFAULT_AUTORUN_SETTINGS.skipUnsolvableTasks;
+
   return {
     minSec,
     maxSec,
     maxPerMin,
     stopOnFillError,
     autoFinishTest,
+    maxApiRetryRounds,
+    baseRetryDelaySec,
+    maxRetryDelaySec,
+    retryBackoffMultiplier,
+    skipUnsolvableTasks,
   };
 }
 
@@ -2557,6 +3784,24 @@ export function normalizeAutoRunState(raw, now = Date.now()) {
   const rawRetries = Number(src.sameUrlRetries);
   const sameUrlRetries = Number.isFinite(rawRetries) && rawRetries >= 0 ? Math.floor(rawRetries) : 0;
 
+  const rawApiRetryRound = Number(src.apiRetryRound);
+  const apiRetryRound =
+    Number.isFinite(rawApiRetryRound) && rawApiRetryRound >= 0 ? Math.floor(rawApiRetryRound) : 0;
+
+  const lastAllApiError = typeof src.lastAllApiError === 'string' ? src.lastAllApiError : '';
+
+  const failedTaskList = Array.isArray(src.failedTaskList)
+    ? src.failedTaskList
+        .filter((item) => item && typeof item === 'object' && typeof item.taskKey === 'string')
+        .map((item) => ({
+          taskKey: String(item.taskKey),
+          pos: String(item.pos ?? ''),
+          title: String(item.title ?? ''),
+          reasonCode: String(item.reasonCode ?? ''),
+          message: String(item.message ?? ''),
+        }))
+    : [];
+
   const requestTimestamps = pruneRequestTimestamps(src.requestTimestamps, now, AUTORUN_RPM_KEEP_MS);
   const visitedTaskUrls = Array.isArray(src.visitedTaskUrls)
     ? src.visitedTaskUrls.filter((u) => typeof u === 'string' && u.trim().length > 0)
@@ -2575,6 +3820,9 @@ export function normalizeAutoRunState(raw, now = Date.now()) {
     visitedTaskUrls,
     lastSubmittedUrl,
     sameUrlRetries,
+    apiRetryRound,
+    lastAllApiError,
+    failedTaskList,
   };
 }
 
@@ -2646,6 +3894,9 @@ export function handleStartAutoRun(sender) {
       visitedTaskUrls: [],
       lastSubmittedUrl: '',
       sameUrlRetries: 0,
+      apiRetryRound: 0,
+      lastAllApiError: '',
+      failedTaskList: [],
     };
 
     const writePayload = { [AUTORUN_STATE_STORAGE_KEY]: nextState };
@@ -2748,6 +3999,28 @@ function dispatchRuntimeMessage(message, sender) {
   switch (message.type) {
     case 'RUN_ANALYSIS':
       return handleRunAnalysis(message.payload, { tabUrl: sender?.tab?.url || '' });
+    case 'GET_PROVIDER_PRESETS':
+      return handleGetProviderPresets();
+    case 'UPSERT_PROFILE':
+      return handleUpsertProfile(message.profile);
+    case 'DELETE_PROFILE':
+      return handleDeleteProfile(message.profileId);
+    case 'MOVE_PROFILE':
+      return handleMoveProfile(message.profileId, message.direction);
+    case 'SET_PROFILE_ENABLED':
+      return handleSetProfileEnabled(message.profileId, message.enabled);
+    case 'SET_AUTO_SWITCH_DISABLED':
+      return handleSetAutoSwitchDisabled(message.disabled);
+    case 'SOLO_PROFILE':
+      return handleSoloProfile(message.profileId);
+    case 'ENABLE_ALL_PROFILES':
+      return handleEnableAllProfiles();
+    case 'UPDATE_BUDGET':
+      return handleUpdateBudget({
+        remaining: message.remaining,
+        maxBudget: message.maxBudget,
+        resetSpent: message.resetSpent,
+      });
     case 'SET_ACTIVE_PROFILE':
       return handleSetActiveProfile(message.profileId);
     case 'NEXT_ACTIVE_PROFILE':
@@ -2758,6 +4031,20 @@ function dispatchRuntimeMessage(message, sender) {
       return handleResetProfileStatuses();
     case 'CLEAR_LOGS':
       return handleClearLogs();
+    case 'APPEND_LOG':
+      return appendLog(message.level, message.message, message.details).then(() => ({ ok: true }));
+    case 'PREPARE_API_RETRY_ROUND':
+      return handlePrepareApiRetryRound(message.round, message.maxRounds);
+    case 'CLEAR_SOLVED_MEMORY':
+      return handleClearSolvedMemory(message.testKey);
+    case 'GET_SOLVED_MEMORY':
+      return handleGetSolvedMemory(message.testKey);
+    case 'RECORD_SOLVED_TASK':
+      return handleRecordSolvedTask(message);
+    case 'RECORD_FAILED_TASK':
+      return handleRecordFailedTask(message);
+    case 'SYNC_SOLVED_TASKS':
+      return handleSyncSolvedTasks(message);
     case 'START_AUTORUN':
       return handleStartAutoRun(sender);
     case 'STOP_AUTORUN':

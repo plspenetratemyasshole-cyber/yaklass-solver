@@ -1,7 +1,8 @@
 /**
  * Multi-provider LLM router for QA Form Assistant.
- * Supports Google Gemini REST API and OpenAI-compatible Chat Completions APIs
- * (Mistral, OpenRouter, Groq, NVIDIA NIM, GitHub Models, DeepSeek, or custom endpoints).
+ * Supports Google Gemini REST API, Anthropic Messages API, and OpenAI-compatible
+ * Chat Completions APIs (Mistral, OpenRouter, Groq, NVIDIA NIM, GitHub Models,
+ * DeepSeek, or custom endpoints).
  *
  * Pure ES module imported by both `background.js` and `popup.js`.
  */
@@ -17,7 +18,7 @@ const OPENROUTER_TITLE = 'QA Form Assistant';
  *
  * @type {Record<string, {
  *   name: string,
- *   protocol: 'gemini' | 'openai',
+ *   protocol: 'gemini' | 'openai' | 'anthropic',
  *   baseUrl: string,
  *   defaultModel: string,
  *   apiKeyUrl: string,
@@ -137,6 +138,23 @@ export const PROVIDER_PRESETS = {
       'deepseek-reasoner',
     ],
   },
+  anthropic: {
+    name: 'Custom Claude / Anthropic',
+    protocol: 'anthropic',
+    baseUrl: 'https://api.anthropic.com/v1',
+    defaultModel: 'claude-sonnet-4-5',
+    apiKeyUrl: 'https://console.anthropic.com/settings/keys',
+    apiKeyHint: 'Для сторонних шлюзов (например, Shugg) укажите их Base URL (https://api.shugg.ru/v1) и Model ID (shugg).',
+    supportsVisionDefault: true,
+    supportsReasoning: false,
+    presetModels: [
+      'shugg',
+      'claude-opus-4-8',
+      'claude-sonnet-5-5',
+      'claude-haiku-5-5',
+      'claude-sonnet-4-5',
+    ],
+  },
   custom: {
     name: 'Custom OpenAI-Compatible',
     protocol: 'openai',
@@ -155,34 +173,60 @@ export const PROVIDER_PRESETS = {
 // ---------------------------------------------------------------------------
 
 /**
- * Fetch a URL with an abort timeout.
+ * Fetch a URL with an abort timeout and optional external AbortSignal.
  *
  * @param {string} url
  * @param {RequestInit} init
  * @param {number} timeoutMs
+ * @param {AbortSignal | null} [externalSignal]
  * @returns {Promise<Response>}
  */
-async function fetchWithTimeout(url, init, timeoutMs) {
+async function fetchWithTimeout(url, init, timeoutMs, externalSignal = null) {
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let timedOut = false;
+  const timer = controller
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+    : null;
+
+  let onExternalAbort = null;
+  if (controller && externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else if (typeof externalSignal.addEventListener === 'function') {
+      onExternalAbort = () => controller.abort(externalSignal.reason);
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
   try {
     return await fetch(url, {
       ...init,
       ...(controller ? { signal: controller.signal } : {}),
     });
+  } catch (err) {
+    if (err && err.name === 'AbortError' && timedOut) {
+      err.isTimeout = true;
+    }
+    throw err;
   } finally {
     if (timer !== null) {
       clearTimeout(timer);
+    }
+    if (onExternalAbort && externalSignal && typeof externalSignal.removeEventListener === 'function') {
+      externalSignal.removeEventListener('abort', onExternalAbort);
     }
   }
 }
 
 /**
  * Normalize a provider base URL by trimming whitespace and trailing slashes
- * (and accidental endpoint suffixes like `/chat/completions` or `/models` for OpenAI).
+ * (and accidental endpoint suffixes like `/chat/completions`, `/messages`, or `/models`).
  *
  * @param {string} rawUrl
- * @param {'gemini' | 'openai'} protocol
+ * @param {'gemini' | 'openai' | 'anthropic'} protocol
  * @returns {string}
  */
 function normalizeBaseUrl(rawUrl, protocol) {
@@ -196,10 +240,47 @@ function normalizeBaseUrl(rawUrl, protocol) {
       .replace(/\/chat\/completions$/i, '')
       .replace(/\/models$/i, '')
       .replace(/\/+$/, '');
+  } else if (protocol === 'anthropic') {
+    cleaned = cleaned
+      .replace(/\/messages$/i, '')
+      .replace(/\/models$/i, '')
+      .replace(/\/+$/, '');
   } else if (protocol === 'gemini') {
     cleaned = cleaned.replace(/\/models$/i, '').replace(/\/+$/, '');
   }
   return cleaned;
+}
+
+/**
+ * Return true for strict OpenAI-compatible gateways that require a minimal request body.
+ *
+ * @param {string} baseUrl
+ * @returns {boolean}
+ */
+export function isStrictMinimalOpenAIGateway(baseUrl) {
+  return typeof baseUrl === 'string' && /shugg\.ru/i.test(baseUrl);
+}
+
+/**
+ * Build headers for Anthropic Messages API and custom Anthropic-compatible gateways.
+ *
+ * @param {string} apiKey
+ * @param {string} baseUrl
+ * @returns {Record<string, string>}
+ */
+function buildAnthropicHeaders(apiKey, baseUrl) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'anthropic-version': '2023-06-01',
+  };
+  if (typeof baseUrl === 'string' && /anthropic\.com/i.test(baseUrl)) {
+    headers['x-api-key'] = apiKey;
+    headers['anthropic-dangerous-direct-browser-access'] = 'true';
+  } else {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+    headers['x-api-key'] = apiKey;
+  }
+  return headers;
 }
 
 /**
@@ -677,10 +758,12 @@ export async function fetchModelsForProvider(providerType, apiKey, customBaseUrl
   }
 
   const endpoint = `${cleanBaseUrl}/models`;
-  const headers = {};
+  let headers = {};
 
   if (preset.protocol === 'gemini') {
     headers['x-goog-api-key'] = cleanApiKey;
+  } else if (preset.protocol === 'anthropic') {
+    headers = buildAnthropicHeaders(cleanApiKey, cleanBaseUrl);
   } else {
     headers['Authorization'] = `Bearer ${cleanApiKey}`;
     if (isOpenRouterTarget(providerType, cleanBaseUrl)) {
@@ -743,6 +826,38 @@ export async function fetchModelsForProvider(providerType, apiKey, customBaseUrl
         )
         .map((item) => item.name.replace(/^models\//i, '').trim())
     );
+  } else if (preset.protocol === 'anthropic') {
+    const candidates = [];
+    const pushModel = (item) => {
+      if (typeof item === 'string' && item.trim()) {
+        candidates.push(item.trim());
+      } else if (item && typeof item === 'object') {
+        if (typeof item.id === 'string' && item.id.trim()) candidates.push(item.id.trim());
+        else if (typeof item.name === 'string' && item.name.trim()) candidates.push(item.name.trim());
+        else if (typeof item.model === 'string' && item.model.trim()) candidates.push(item.model.trim());
+      }
+    };
+
+    if (Array.isArray(bodyJson.data)) {
+      bodyJson.data.forEach(pushModel);
+    } else if (bodyJson.data && typeof bodyJson.data === 'object') {
+      pushModel(bodyJson.data);
+    }
+    if (Array.isArray(bodyJson.models)) {
+      bodyJson.models.forEach(pushModel);
+    }
+    if (Array.isArray(bodyJson)) {
+      bodyJson.forEach(pushModel);
+    }
+    for (const field of ['model', 'selected_model', 'selectedModel', 'default_model', 'defaultModel']) {
+      if (typeof bodyJson[field] === 'string' && bodyJson[field].trim()) {
+        candidates.push(bodyJson[field].trim());
+      }
+    }
+    if (candidates.length === 0 && typeof bodyJson.id === 'string' && bodyJson.id.trim()) {
+      candidates.push(bodyJson.id.trim());
+    }
+    models = sortModelIds(candidates);
   } else {
     const rawList = Array.isArray(bodyJson.data)
       ? bodyJson.data
@@ -876,7 +991,7 @@ export function extractJsonFromText(rawText) {
  *   | { ok: false, httpStatus: number, headers: Headers | null, json: any, rawText: string, apiMessage: string, retryAfterSec: number | null, networkError?: boolean }
  * >}
  */
-async function postJsonRequest(endpoint, headers, requestBody, providerName) {
+async function postJsonRequest(endpoint, headers, requestBody, providerName, signal = null) {
   let response;
   try {
     response = await fetchWithTimeout(
@@ -889,10 +1004,12 @@ async function postJsonRequest(endpoint, headers, requestBody, providerName) {
         },
         body: JSON.stringify(requestBody),
       },
-      COMPLETION_FETCH_TIMEOUT_MS
+      COMPLETION_FETCH_TIMEOUT_MS,
+      signal
     );
   } catch (err) {
-    const isTimeout = Boolean(err && err.name === 'AbortError');
+    const isTimeout = Boolean(err && err.name === 'AbortError' && err.isTimeout);
+    const isAborted = Boolean(err && err.name === 'AbortError' && !err.isTimeout);
     const rawErr = err && err.message ? err.message : 'Unable to reach server.';
     return {
       ok: false,
@@ -902,7 +1019,9 @@ async function postJsonRequest(endpoint, headers, requestBody, providerName) {
       rawText: rawErr,
       apiMessage: isTimeout
         ? `${providerName} API request timed out. Please try again or lower the reasoning level.`
-        : `Network error while contacting ${providerName}: ${rawErr}`,
+        : isAborted
+          ? `${providerName} API request was aborted.`
+          : `Network error while contacting ${providerName}: ${rawErr}`,
       retryAfterSec: null,
       networkError: true,
     };
@@ -1175,9 +1294,224 @@ function mapReasoningEffortForOpenAi(reasoningLevel) {
 }
 
 /**
+ * Invoke an Anthropic Messages API or Anthropic-compatible gateway (`POST /v1/messages`).
+ *
+ * @param {{
+ *   providerType?: string,
+ *   provider?: string,
+ *   name?: string,
+ *   apiKey: string,
+ *   baseUrl?: string,
+ *   model: string,
+ *   supportsVision?: boolean,
+ * }} profile
+ * @param {{
+ *   systemInstruction?: string,
+ *   userPromptText?: string,
+ *   images?: Array<{ label?: string, nearbyContext?: string, alt?: string, mimeType?: string, base64: string }>,
+ *   responseSchema?: Record<string, unknown> | null,
+ * }} payload
+ * @param {AbortSignal | null} [signal]
+ */
+export async function callAnthropicCompatible(profile, payload = {}, signal = null) {
+  const providerType = String((profile && (profile.providerType || profile.provider)) || 'anthropic').trim();
+  const preset = PROVIDER_PRESETS[providerType] || PROVIDER_PRESETS.anthropic;
+  const providerName = (profile && profile.name) || preset.name;
+
+  const apiKey = profile && typeof profile.apiKey === 'string' ? profile.apiKey.trim() : '';
+  if (!apiKey) {
+    return {
+      ok: false,
+      httpStatus: 0,
+      retryAfterSec: null,
+      errorMessage: `${providerName} API key is missing.`,
+      rawError: null,
+    };
+  }
+
+  const model = profile && typeof profile.model === 'string' ? profile.model.trim() : '';
+  if (!model) {
+    return {
+      ok: false,
+      httpStatus: 0,
+      retryAfterSec: null,
+      errorMessage: `No model ID configured for ${providerName}.`,
+      rawError: null,
+    };
+  }
+
+  const rawBaseUrl =
+    profile && typeof profile.baseUrl === 'string' && profile.baseUrl.trim()
+      ? profile.baseUrl.trim()
+      : preset.baseUrl;
+  const trimmedBaseUrl = rawBaseUrl.replace(/\/+$/, '');
+  if (!trimmedBaseUrl || !/^https?:\/\//i.test(trimmedBaseUrl)) {
+    return {
+      ok: false,
+      httpStatus: 0,
+      retryAfterSec: null,
+      errorMessage: `A valid HTTP(S) base URL is required for ${providerName}.`,
+      rawError: null,
+    };
+  }
+
+  const endpoint = /\/messages$/i.test(trimmedBaseUrl)
+    ? trimmedBaseUrl
+    : `${trimmedBaseUrl}/messages`;
+  const headers = buildAnthropicHeaders(apiKey, trimmedBaseUrl);
+
+  const systemInstruction = payload && typeof payload.systemInstruction === 'string' ? payload.systemInstruction : '';
+  const userPromptText = payload && typeof payload.userPromptText === 'string' ? payload.userPromptText : '';
+  const responseSchema = payload ? payload.responseSchema : null;
+  const rawImages = payload && Array.isArray(payload.images) ? payload.images : [];
+  const allowVision = !profile || profile.supportsVision !== false;
+  const validImages = allowVision ? rawImages.filter((img) => img && img.base64) : [];
+
+  const systemPrompt = buildOpenAiSystemPrompt(systemInstruction, responseSchema);
+
+  let userContent;
+  if (validImages.length > 0) {
+    userContent = [];
+    for (let imgIdx = 0; imgIdx < validImages.length; imgIdx++) {
+      const img = validImages[imgIdx];
+      userContent.push({ type: 'text', text: formatImageMarkerText(img, imgIdx) });
+      userContent.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: img.mimeType || 'image/png',
+          data: img.base64,
+        },
+      });
+    }
+    userContent.push({ type: 'text', text: String(userPromptText || '') });
+  } else {
+    userContent = String(userPromptText || '');
+  }
+
+  // Strictly minimal Anthropic body: omit temperature, top_p, stop_sequences, tools, tool_choice
+  const requestBody = {
+    model,
+    max_tokens: 4096,
+    system: systemPrompt,
+    messages: [
+      {
+        role: 'user',
+        content: userContent,
+      },
+    ],
+  };
+
+  const result = await postJsonRequest(endpoint, headers, requestBody, providerName, signal);
+
+  if (!result.ok) {
+    return {
+      ok: false,
+      httpStatus: result.httpStatus,
+      retryAfterSec: result.retryAfterSec,
+      errorMessage: result.networkError
+        ? result.apiMessage
+        : formatProviderHttpError(providerName, result.httpStatus, result.apiMessage, model, result.retryAfterSec),
+      rawError: result.json || result.rawText,
+    };
+  }
+
+  const responseJson = result.json;
+  if (!responseJson || typeof responseJson !== 'object') {
+    return {
+      ok: false,
+      httpStatus: result.status,
+      retryAfterSec: null,
+      errorMessage: `${providerName} returned an empty or non-JSON HTTP response.`,
+      rawError: result.rawText,
+    };
+  }
+
+  // Handle gateways that occasionally return HTTP 200 with an embedded `error` object
+  if (responseJson.error && !Array.isArray(responseJson.content)) {
+    const embeddedStatus = Number.isInteger(Number(responseJson.error.code))
+      ? Number(responseJson.error.code)
+      : result.status;
+    const apiMessage = extractApiErrorMessage(responseJson, result.rawText);
+    const retryAfterSec = parseRetryAfterSeconds(result.headers, apiMessage, responseJson, embeddedStatus);
+    return {
+      ok: false,
+      httpStatus: embeddedStatus,
+      retryAfterSec,
+      errorMessage: formatProviderHttpError(providerName, embeddedStatus, apiMessage, model, retryAfterSec),
+      rawError: responseJson,
+    };
+  }
+
+  const blocks = Array.isArray(responseJson.content) ? responseJson.content : [];
+  const rawContent = blocks
+    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('')
+    .trim();
+
+  if (!rawContent) {
+    const stopReason = responseJson.stop_reason ? responseJson.stop_reason : 'unknown';
+    return {
+      ok: false,
+      httpStatus: result.status,
+      retryAfterSec: null,
+      errorMessage: `${providerName} returned empty message content (stop_reason: ${stopReason}).`,
+      rawError: responseJson,
+    };
+  }
+
+  let parsedJson;
+  try {
+    parsedJson = extractJsonFromText(rawContent);
+  } catch (err) {
+    return {
+      ok: false,
+      httpStatus: result.status,
+      retryAfterSec: null,
+      errorMessage: err && err.message ? err.message : `Failed to parse JSON from ${providerName} response.`,
+      rawError: rawContent,
+    };
+  }
+
+  if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+    return {
+      ok: false,
+      httpStatus: result.status,
+      retryAfterSec: null,
+      errorMessage: `${providerName} JSON output did not match the expected object structure.`,
+      rawError: parsedJson,
+    };
+  }
+
+  const rawUsage = responseJson.usage || {};
+  const promptTokenCount = toNonNegativeInt(rawUsage.input_tokens);
+  const candidatesTokenCount = toNonNegativeInt(rawUsage.output_tokens);
+  const thoughtsTokenCount = 0;
+  const costTokens = toNonNegativeInt(rawUsage.cost_tokens);
+  const reportedTotal = toNonNegativeInt(rawUsage.total_tokens);
+  const totalTokenCount =
+    reportedTotal > 0 ? reportedTotal : promptTokenCount + candidatesTokenCount;
+
+  return {
+    ok: true,
+    parsedJson,
+    usageMetadata: {
+      promptTokenCount,
+      candidatesTokenCount,
+      thoughtsTokenCount,
+      totalTokenCount,
+      input_tokens: promptTokenCount,
+      output_tokens: candidatesTokenCount,
+      ...(costTokens > 0 ? { cost_tokens: costTokens } : {}),
+    },
+  };
+}
+
+/**
  * Invoke an OpenAI-compatible model via `/chat/completions`.
  */
-async function callOpenAiAdapter({
+export async function callOpenAICompatible({
   providerType,
   preset,
   baseUrl,
@@ -1189,6 +1523,7 @@ async function callOpenAiAdapter({
   userPromptText,
   images,
   responseSchema,
+  signal = null,
 }) {
   const endpoint = `${baseUrl}/chat/completions`;
   const headers = {
@@ -1226,8 +1561,18 @@ async function callOpenAiAdapter({
   ];
 
   const mappedEffort = supportsReasoning ? mapReasoningEffortForOpenAi(reasoningLevel) : null;
+  const strictMinimal = isStrictMinimalOpenAIGateway(baseUrl);
+
+  const buildMinimalBody = () => ({
+    model,
+    messages,
+    max_tokens: 4096,
+  });
 
   const buildRequestBody = ({ includeResponseFormat, includeReasoningEffort }) => {
+    if (strictMinimal) {
+      return buildMinimalBody();
+    }
     const body = {
       model,
       messages,
@@ -1241,65 +1586,28 @@ async function callOpenAiAdapter({
     return body;
   };
 
-  let includeResponseFormat = true;
-  let includeReasoningEffort = Boolean(mappedEffort);
-  let retried = false;
-
   let result = await postJsonRequest(
     endpoint,
     headers,
-    buildRequestBody({ includeResponseFormat, includeReasoningEffort }),
-    preset.name
+    strictMinimal
+      ? buildMinimalBody()
+      : buildRequestBody({
+          includeResponseFormat: true,
+          includeReasoningEffort: Boolean(mappedEffort),
+        }),
+    preset.name,
+    signal
   );
 
-  // If HTTP 400 rejects `response_format` or `reasoning_effort`, retry without the rejected field(s)
-  while (!result.ok && result.httpStatus === 400 && !retried) {
-    const errMsg = result.apiMessage || '';
-    const rejectsResponseFormat =
-      includeResponseFormat &&
-      /response_format|json_object|json[\s_-]?mode|structured[\s_-]?output/i.test(errMsg);
-    const rejectsReasoningEffort =
-      includeReasoningEffort &&
-      /reasoning_effort|reasoning[\s_-]?effort|\beffort\b/i.test(errMsg);
-
-    if (!rejectsResponseFormat && !rejectsReasoningEffort) {
-      break;
-    }
-
-    if (rejectsResponseFormat) {
-      includeResponseFormat = false;
-    }
-    if (rejectsReasoningEffort) {
-      includeReasoningEffort = false;
-    }
-    retried = true;
-
-    result = await postJsonRequest(
-      endpoint,
-      headers,
-      buildRequestBody({ includeResponseFormat, includeReasoningEffort }),
-      preset.name
-    );
-
-    // If a second distinct optional field is now rejected on HTTP 400, strip that one too (at most one retry per field)
-    if (!result.ok && result.httpStatus === 400) {
-      const nextErrMsg = result.apiMessage || '';
-      const nextRejectsRF =
-        includeResponseFormat &&
-        /response_format|json_object|json[\s_-]?mode|structured[\s_-]?output/i.test(nextErrMsg);
-      const nextRejectsRE =
-        includeReasoningEffort &&
-        /reasoning_effort|reasoning[\s_-]?effort|\beffort\b/i.test(nextErrMsg);
-      if (nextRejectsRF || nextRejectsRE) {
-        if (nextRejectsRF) includeResponseFormat = false;
-        if (nextRejectsRE) includeReasoningEffort = false;
-        result = await postJsonRequest(
-          endpoint,
-          headers,
-          buildRequestBody({ includeResponseFormat, includeReasoningEffort }),
-          preset.name
-        );
-      }
+  // Universal HTTP 400 compatibility fallback: retry ONCE with strictly minimal body
+  if (!result.ok && result.httpStatus === 400 && !strictMinimal) {
+    const errText = `${result.apiMessage || ''} ${result.rawText || ''}`;
+    if (
+      /invalid_tool_schema|response_format|json_schema|json_object|json[\s_-]?mode|structured[\s_-]?output|temperature|top_p|stop_sequences|reasoning_effort|\beffort\b|tool|unsupported|not supported|unknown/i.test(
+        errText
+      )
+    ) {
+      result = await postJsonRequest(endpoint, headers, buildMinimalBody(), preset.name, signal);
     }
   }
 
@@ -1414,12 +1722,16 @@ async function callOpenAiAdapter({
   }
 
   // Normalize OpenAI usage into Gemini-compatible usageMetadata shape.
+  // Supports both prompt_tokens/completion_tokens and input_tokens/output_tokens.
   // `thoughtsTokenCount` is intentionally 0 because OpenAI `completion_tokens` already
   // includes reasoning tokens, avoiding double billing in `pricing.js`.
   const rawUsage = responseJson.usage || {};
-  const promptTokenCount = toNonNegativeInt(rawUsage.prompt_tokens);
-  const candidatesTokenCount = toNonNegativeInt(rawUsage.completion_tokens);
+  const promptTokenCount =
+    toNonNegativeInt(rawUsage.prompt_tokens) || toNonNegativeInt(rawUsage.input_tokens);
+  const candidatesTokenCount =
+    toNonNegativeInt(rawUsage.completion_tokens) || toNonNegativeInt(rawUsage.output_tokens);
   const thoughtsTokenCount = 0;
+  const costTokens = toNonNegativeInt(rawUsage.cost_tokens);
   const reportedTotal = toNonNegativeInt(rawUsage.total_tokens);
   const totalTokenCount = reportedTotal > 0 ? reportedTotal : promptTokenCount + candidatesTokenCount;
 
@@ -1431,6 +1743,9 @@ async function callOpenAiAdapter({
       candidatesTokenCount,
       thoughtsTokenCount,
       totalTokenCount,
+      input_tokens: promptTokenCount,
+      output_tokens: candidatesTokenCount,
+      ...(costTokens > 0 ? { cost_tokens: costTokens } : {}),
     },
   };
 }
@@ -1480,6 +1795,7 @@ export async function callProviderModel({
   userPromptText = '',
   images = [],
   responseSchema = null,
+  signal = null,
 }) {
   if (!profile || typeof profile !== 'object') {
     return {
@@ -1557,7 +1873,27 @@ export async function callProviderModel({
     });
   }
 
-  return callOpenAiAdapter({
+  if (preset.protocol === 'anthropic') {
+    return callAnthropicCompatible(
+      {
+        ...profile,
+        providerType,
+        name: profile.name || preset.name,
+        apiKey,
+        baseUrl: rawBaseUrl,
+        model,
+      },
+      {
+        systemInstruction,
+        userPromptText,
+        images: safeImages,
+        responseSchema,
+      },
+      signal
+    );
+  }
+
+  return callOpenAICompatible({
     providerType,
     preset,
     baseUrl,
@@ -1569,5 +1905,6 @@ export async function callProviderModel({
     userPromptText,
     images: safeImages,
     responseSchema,
+    signal,
   });
 }

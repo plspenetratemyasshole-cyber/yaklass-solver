@@ -14,6 +14,7 @@ const PROVIDER_ORDER = [
   'nvidia',
   'github',
   'deepseek',
+  'anthropic',
   'custom',
 ];
 
@@ -31,11 +32,21 @@ const elements = {
   autoRunMinSec: document.getElementById('autoRunMinSec'),
   autoRunMaxSec: document.getElementById('autoRunMaxSec'),
   autoRunMaxPerMin: document.getElementById('autoRunMaxPerMin'),
+  autoRunMaxApiRetryRounds: document.getElementById('autoRunMaxApiRetryRounds'),
+  autoRunBaseRetryDelaySec: document.getElementById('autoRunBaseRetryDelaySec'),
+  autoRunMaxRetryDelaySec: document.getElementById('autoRunMaxRetryDelaySec'),
+  autoRunRetrySchedulePreview: document.getElementById('autoRunRetrySchedulePreview'),
   autoRunStopOnFillError: document.getElementById('autoRunStopOnFillError'),
   autoRunAutoFinishTest: document.getElementById('autoRunAutoFinishTest'),
+  autoRunSkipUnsolvableTasks: document.getElementById('autoRunSkipUnsolvableTasks'),
+  autoRunMemorySummary: document.getElementById('autoRunMemorySummary'),
+  resetSolvedMemoryBtn: document.getElementById('resetSolvedMemoryBtn'),
 
   // Providers pool
   providersCountBadge: document.getElementById('providersCountBadge'),
+  lockAutoSwitchPill: document.getElementById('lockAutoSwitchPill'),
+  lockAutoSwitchCb: document.getElementById('lockAutoSwitchCb'),
+  enableAllProvidersBtn: document.getElementById('enableAllProvidersBtn'),
   resetStatusesBtn: document.getElementById('resetStatusesBtn'),
   addProviderBtn: document.getElementById('addProviderBtn'),
   providersListView: document.getElementById('providersListView'),
@@ -93,12 +104,18 @@ const elements = {
 
 const AUTORUN_SETTINGS_KEY = 'qaAutoRunSettings';
 const AUTORUN_STATE_KEY = 'qaAutoRun';
+const SOLVED_TASKS_STORAGE_KEY = 'qaSolvedTasksByTest';
 const DEFAULT_AUTORUN_SETTINGS = Object.freeze({
   minSec: 15,
   maxSec: 35,
   maxPerMin: 4,
   stopOnFillError: true,
   autoFinishTest: false,
+  maxApiRetryRounds: 7,
+  baseRetryDelaySec: 30,
+  maxRetryDelaySec: 420,
+  retryBackoffMultiplier: 1.8,
+  skipUnsolvableTasks: true,
 });
 const DEFAULT_AUTORUN_STATE = Object.freeze({
   active: false,
@@ -108,16 +125,21 @@ const DEFAULT_AUTORUN_STATE = Object.freeze({
   phase: 'idle',
   statusText: '',
   nextActionAt: 0,
+  apiRetryRound: 0,
+  lastAllApiError: '',
+  failedTaskList: [],
 });
 
 let statusTimer = null;
 let cooldownTicker = null;
 let autoRunTicker = null;
 
-let profilesStore = { profiles: [], activeProfileId: '' };
+let profilesStore = { profiles: [], activeProfileId: '', disableAutoSwitch: false };
 let currentBudget = { ...DEFAULT_BUDGET };
 let autoRunSettings = { ...DEFAULT_AUTORUN_SETTINGS };
 let autoRunState = { ...DEFAULT_AUTORUN_STATE };
+let solvedTasksByTest = {};
+let activeTabTestKey = '';
 let fetchedModelsByProvider = {};
 let currentLogs = [];
 const expandedLogIds = new Set();
@@ -229,6 +251,9 @@ function normalizeFetchedModelsMap(raw) {
 }
 
 function getProfileStatusInfo(profile, isActive, now = Date.now()) {
+  if (profile.enabled === false) {
+    return { key: 'disabled', label: 'DISABLED' };
+  }
   if (profile.status === 'invalid') {
     return { key: 'invalid', label: 'INVALID' };
   }
@@ -248,15 +273,15 @@ function getProfileStatusInfo(profile, isActive, now = Date.now()) {
 function normalizeLocalProfilesStore(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const list = Array.isArray(src.profiles) ? src.profiles.map((p) => ({ ...p })) : [];
-  let activeProfileId = typeof src.activeProfileId === 'string' ? src.activeProfileId : '';
-  if (!activeProfileId || !list.some((p) => p.id === activeProfileId)) {
+  const disableAutoSwitch = src.disableAutoSwitch === true;
+  let activeProfileId = typeof src.activeProfileId === 'string' ? src.activeProfileId.trim() : '';
+  if (!activeProfileId || !list.some((p) => p.id === activeProfileId && p.enabled !== false)) {
     const fallback =
-      list.find((p) => p.enabled && p.apiKey && p.apiKey.trim()) ||
-      list.find((p) => p.enabled) ||
-      list[0];
+      list.find((p) => p.enabled !== false && p.apiKey && p.apiKey.trim()) ||
+      list.find((p) => p.enabled !== false);
     activeProfileId = fallback ? fallback.id : '';
   }
-  return { profiles: list, activeProfileId };
+  return { profiles: list, activeProfileId, disableAutoSwitch };
 }
 
 async function persistProfilesStore(nextStore, label = '') {
@@ -272,28 +297,43 @@ async function persistProfilesStore(nextStore, label = '') {
 // ---------------------------------------------------------------------------
 
 function renderActiveStrip() {
-  const { profiles, activeProfileId } = profilesStore;
-  const active = profiles.find((p) => p.id === activeProfileId) || null;
+  const { profiles, activeProfileId, disableAutoSwitch } = profilesStore;
+  const isLocked = disableAutoSwitch === true;
+  const active = profiles.find((p) => p.id === activeProfileId && p.enabled !== false) || null;
   const now = Date.now();
+
+  if (elements.lockAutoSwitchCb) {
+    elements.lockAutoSwitchCb.checked = isLocked;
+  }
+  if (elements.lockAutoSwitchPill) {
+    elements.lockAutoSwitchPill.classList.toggle('is-locked', isLocked);
+  }
+  if (elements.enableAllProvidersBtn) {
+    elements.enableAllProvidersBtn.disabled = !profiles.some((p) => p.enabled === false);
+  }
 
   elements.activeStatusDot.className = 'status-dot';
 
   if (!active) {
-    elements.activeProviderLabel.textContent = 'None configured';
-    elements.activeProviderLabel.title = 'Add a provider profile below to start';
-    elements.activeStatusDot.classList.add('idle');
+    elements.activeProviderLabel.textContent =
+      profiles.length === 0 ? 'None configured' : '⚠ No Active API (all disabled)';
+    elements.activeProviderLabel.title =
+      profiles.length === 0
+        ? 'Add a provider profile below to start'
+        : 'Enable at least one provider below';
+    elements.activeStatusDot.classList.add(profiles.length === 0 ? 'idle' : 'invalid');
     elements.nextProviderBtn.disabled = true;
     return;
   }
 
-  const label = `${active.name} • ${active.model}`;
+  const label = `${isLocked ? '🔒 ' : ''}${active.name} • ${active.model}`;
   elements.activeProviderLabel.textContent = label;
-  elements.activeProviderLabel.title = `${label}${active.apiKey ? ` (${maskApiKey(active.apiKey)})` : ' (No API key)'}`;
+  elements.activeProviderLabel.title = `${label}${active.apiKey ? ` (${maskApiKey(active.apiKey)})` : ' (No API key)'}${isLocked ? ' [LOCKED: no auto-switch]' : ''}`;
 
   const statusInfo = getProfileStatusInfo(active, true, now);
   elements.activeStatusDot.classList.add(statusInfo.key);
 
-  const enabledCount = profiles.filter((p) => p.enabled).length;
+  const enabledCount = profiles.filter((p) => p.enabled !== false).length;
   elements.nextProviderBtn.disabled = enabledCount <= 1;
 }
 
@@ -339,7 +379,9 @@ function updateCooldownTickers() {
 
 function renderProvidersList() {
   const { profiles, activeProfileId } = profilesStore;
-  const enabledReadyCount = profiles.filter((p) => p.enabled && p.apiKey && p.apiKey.trim()).length;
+  const enabledReadyCount = profiles.filter(
+    (p) => p.enabled !== false && p.apiKey && p.apiKey.trim()
+  ).length;
   elements.providersCountBadge.textContent =
     profiles.length > 0 ? `${enabledReadyCount}/${profiles.length}` : '0';
 
@@ -355,36 +397,49 @@ function renderProvidersList() {
   const now = Date.now();
 
   profiles.forEach((profile, index) => {
-    const isActive = profile.id === activeProfileId;
+    const isEnabled = profile.enabled !== false;
+    const isActive = isEnabled && profile.id === activeProfileId;
     const statusInfo = getProfileStatusInfo(profile, isActive, now);
 
     const row = document.createElement('div');
     row.className = 'provider-row';
     row.setAttribute('role', 'listitem');
     if (isActive) row.classList.add('is-active');
-    if (!profile.enabled) row.classList.add('is-disabled');
+    if (!isEnabled) row.classList.add('is-disabled');
 
     // Main horizontal row
     const main = document.createElement('div');
     main.className = 'provider-row-main';
 
-    // Enable checkbox
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.className = 'provider-enable-cb';
-    cb.checked = Boolean(profile.enabled);
-    cb.title = profile.enabled ? 'Disable provider in failover pool' : 'Enable provider in failover pool';
-    cb.setAttribute('aria-label', `Enable ${profile.name}`);
-    cb.addEventListener('change', async () => {
-      const nextProfiles = profilesStore.profiles.map((p) =>
-        p.id === profile.id ? { ...p, enabled: cb.checked } : p
-      );
-      await persistProfilesStore(
-        { ...profilesStore, profiles: nextProfiles },
-        cb.checked ? `${profile.name} enabled` : `${profile.name} disabled`
-      );
+    // ON/OFF toggle switch
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = `provider-switch ${isEnabled ? 'is-on' : 'is-off'}`;
+    toggleBtn.setAttribute('role', 'switch');
+    toggleBtn.setAttribute('aria-checked', String(isEnabled));
+    toggleBtn.setAttribute('aria-label', `${isEnabled ? 'Disable' : 'Enable'} ${profile.name}`);
+    toggleBtn.title = isEnabled
+      ? 'ON — click to hard-disable (never used automatically)'
+      : 'OFF — disabled (click to enable)';
+    toggleBtn.addEventListener('click', async () => {
+      const nextEnabled = !isEnabled;
+      toggleBtn.disabled = true;
+      try {
+        const res = await sendBgMessage({
+          type: 'SET_PROFILE_ENABLED',
+          profileId: profile.id,
+          enabled: nextEnabled,
+        });
+        if (res.ok) {
+          showStatus(nextEnabled ? `${profile.name} ON` : `${profile.name} OFF (hard-disabled)`);
+        } else {
+          showStatus(res.error || 'Update failed', 'error');
+        }
+      } finally {
+        toggleBtn.disabled = false;
+      }
     });
-    main.appendChild(cb);
+    main.appendChild(toggleBtn);
 
     // Priority Up / Down
     const prioWrap = document.createElement('div');
@@ -472,8 +527,12 @@ function renderProvidersList() {
       useBtn.type = 'button';
       useBtn.className = 'use-btn';
       useBtn.textContent = 'Use';
-      useBtn.title = `Force-switch to ${profile.name}`;
+      useBtn.disabled = !isEnabled;
+      useBtn.title = isEnabled
+        ? `Force-switch to ${profile.name}`
+        : 'Disabled — turn ON first to use';
       useBtn.addEventListener('click', async () => {
+        if (!isEnabled) return;
         const res = await sendBgMessage({
           type: 'SET_ACTIVE_PROFILE',
           profileId: profile.id,
@@ -486,6 +545,29 @@ function renderProvidersList() {
       });
       actions.appendChild(useBtn);
     }
+
+    const soloBtn = document.createElement('button');
+    soloBtn.type = 'button';
+    soloBtn.className = 'solo-btn';
+    soloBtn.textContent = 'Solo';
+    soloBtn.title = 'Disable all other APIs and test only this one';
+    soloBtn.addEventListener('click', async () => {
+      soloBtn.disabled = true;
+      try {
+        const res = await sendBgMessage({
+          type: 'SOLO_PROFILE',
+          profileId: profile.id,
+        });
+        if (res.ok) {
+          showStatus(`Solo: only ${profile.name} ON`);
+        } else {
+          showStatus(res.error || 'Solo failed', 'error');
+        }
+      } finally {
+        soloBtn.disabled = false;
+      }
+    });
+    actions.appendChild(soloBtn);
 
     const editBtn = document.createElement('button');
     editBtn.type = 'button';
@@ -541,13 +623,16 @@ async function deleteProfile(profileId) {
   let nextActiveId = profilesStore.activeProfileId;
   if (nextActiveId === profileId) {
     const fallback =
-      nextProfiles.find((p) => p.enabled && p.apiKey && p.apiKey.trim()) ||
-      nextProfiles.find((p) => p.enabled) ||
-      nextProfiles[0];
+      nextProfiles.find((p) => p.enabled !== false && p.apiKey && p.apiKey.trim()) ||
+      nextProfiles.find((p) => p.enabled !== false);
     nextActiveId = fallback ? fallback.id : '';
   }
   await persistProfilesStore(
-    { profiles: nextProfiles, activeProfileId: nextActiveId },
+    {
+      profiles: nextProfiles,
+      activeProfileId: nextActiveId,
+      disableAutoSwitch: profilesStore.disableAutoSwitch === true,
+    },
     `Deleted ${target.name}`
   );
 }
@@ -641,13 +726,17 @@ function updateFormSelectedModelPreview() {
   elements.formSelectedModelPreview.textContent = modelId ? `Using: ${modelId}` : '';
 }
 
+function requiresEditableBaseUrl(providerType) {
+  return providerType === 'custom' || providerType === 'anthropic';
+}
+
 function updateBaseUrlVisibility(providerType) {
-  const isCustom = providerType === 'custom';
-  const showInput = isCustom || formBaseUrlExpanded;
+  const alwaysShow = requiresEditableBaseUrl(providerType);
+  const showInput = alwaysShow || formBaseUrlExpanded;
 
   elements.formBaseUrlInputWrap.classList.toggle('hidden', !showInput);
   elements.formBaseUrlCollapsedHint.classList.toggle('hidden', showInput);
-  elements.toggleBaseUrlBtn.classList.toggle('hidden', isCustom || !formBaseUrlExpanded);
+  elements.toggleBaseUrlBtn.classList.toggle('hidden', alwaysShow || !formBaseUrlExpanded);
   elements.formBaseUrlPreview.textContent =
     elements.formBaseUrl.value.trim() || PROVIDER_PRESETS[providerType]?.baseUrl || '';
 }
@@ -696,7 +785,7 @@ function applyPresetToForm(providerType, { keepApiKey = true } = {}) {
   if (!keepApiKey) {
     elements.formApiKey.value = '';
   }
-  formBaseUrlExpanded = providerType === 'custom';
+  formBaseUrlExpanded = requiresEditableBaseUrl(providerType);
   updateBaseUrlVisibility(providerType);
   updateReasoningAvailability(providerType);
   updateApiKeyLink(providerType);
@@ -731,7 +820,8 @@ function openProviderForm(profile = null) {
     elements.formInputPrice.value = formatPriceInput(profile.pricing?.input ?? 0);
     elements.formOutputPrice.value = formatPriceInput(profile.pricing?.output ?? 0);
 
-    formBaseUrlExpanded = providerType === 'custom' || (profile.baseUrl && profile.baseUrl !== preset.baseUrl);
+    formBaseUrlExpanded =
+      requiresEditableBaseUrl(providerType) || (profile.baseUrl && profile.baseUrl !== preset.baseUrl);
     updateBaseUrlVisibility(providerType);
     updateReasoningAvailability(providerType);
     updateApiKeyLink(providerType);
@@ -834,7 +924,7 @@ async function handleSaveProviderForm(event) {
   const inputRate = parseDecimalInput(inputRaw);
   const outputRate = parseDecimalInput(outputRaw);
 
-  if (providerType === 'custom' && (!baseUrl || !/^https?:\/\//i.test(baseUrl))) {
+  if (requiresEditableBaseUrl(providerType) && (!baseUrl || !/^https?:\/\//i.test(baseUrl))) {
     setHint(elements.formErrorHint, 'Enter a valid http(s) Base URL for custom provider.', 'error');
     return;
   }
@@ -892,7 +982,11 @@ async function handleSaveProviderForm(event) {
   }
 
   await persistProfilesStore(
-    { profiles: list, activeProfileId: nextActiveId },
+    {
+      profiles: list,
+      activeProfileId: nextActiveId,
+      disableAutoSwitch: profilesStore.disableAutoSwitch === true,
+    },
     editingProfileId ? `Updated ${name}` : `Added ${name}`
   );
   closeProviderForm();
@@ -1067,33 +1161,45 @@ async function copyLogsToClipboard() {
 function normalizeAutoRunSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
 
-  const rawMin =
-    src.minSec !== undefined && src.minSec !== null && src.minSec !== '' && typeof src.minSec !== 'boolean'
-      ? Number(src.minSec)
-      : NaN;
+  const parseNum = (val) =>
+    val !== undefined && val !== null && val !== '' && typeof val !== 'boolean' ? Number(val) : NaN;
+
+  const rawMin = parseNum(src.minSec);
   const minSec = Number.isFinite(rawMin)
     ? Math.min(600, Math.max(3, Math.round(rawMin)))
     : DEFAULT_AUTORUN_SETTINGS.minSec;
 
-  const rawMax =
-    src.maxSec !== undefined && src.maxSec !== null && src.maxSec !== '' && typeof src.maxSec !== 'boolean'
-      ? Number(src.maxSec)
-      : NaN;
+  const rawMax = parseNum(src.maxSec);
   const clampedMax = Number.isFinite(rawMax)
     ? Math.min(600, Math.max(3, Math.round(rawMax)))
     : DEFAULT_AUTORUN_SETTINGS.maxSec;
   const maxSec = Math.max(minSec, clampedMax);
 
-  const rawRpm =
-    src.maxPerMin !== undefined &&
-    src.maxPerMin !== null &&
-    src.maxPerMin !== '' &&
-    typeof src.maxPerMin !== 'boolean'
-      ? Number(src.maxPerMin)
-      : NaN;
+  const rawRpm = parseNum(src.maxPerMin);
   const maxPerMin = Number.isFinite(rawRpm)
     ? Math.min(60, Math.max(1, Math.floor(rawRpm)))
     : DEFAULT_AUTORUN_SETTINGS.maxPerMin;
+
+  const rawMaxRetries = parseNum(src.maxApiRetryRounds);
+  const maxApiRetryRounds = Number.isFinite(rawMaxRetries)
+    ? Math.min(15, Math.max(1, Math.floor(rawMaxRetries)))
+    : DEFAULT_AUTORUN_SETTINGS.maxApiRetryRounds;
+
+  const rawBaseDelay = parseNum(src.baseRetryDelaySec);
+  const baseRetryDelaySec = Number.isFinite(rawBaseDelay)
+    ? Math.min(300, Math.max(5, Math.round(rawBaseDelay)))
+    : DEFAULT_AUTORUN_SETTINGS.baseRetryDelaySec;
+
+  const rawMaxDelay = parseNum(src.maxRetryDelaySec);
+  const clampedMaxDelay = Number.isFinite(rawMaxDelay)
+    ? Math.min(1800, Math.max(30, Math.round(rawMaxDelay)))
+    : DEFAULT_AUTORUN_SETTINGS.maxRetryDelaySec;
+  const maxRetryDelaySec = Math.max(baseRetryDelaySec, clampedMaxDelay);
+
+  const rawMult = parseNum(src.retryBackoffMultiplier);
+  const retryBackoffMultiplier = Number.isFinite(rawMult)
+    ? Math.round(Math.min(5, Math.max(1, rawMult)) * 100) / 100
+    : DEFAULT_AUTORUN_SETTINGS.retryBackoffMultiplier;
 
   return {
     minSec,
@@ -1107,6 +1213,14 @@ function normalizeAutoRunSettings(raw) {
       typeof src.autoFinishTest === 'boolean'
         ? src.autoFinishTest
         : DEFAULT_AUTORUN_SETTINGS.autoFinishTest,
+    maxApiRetryRounds,
+    baseRetryDelaySec,
+    maxRetryDelaySec,
+    retryBackoffMultiplier,
+    skipUnsolvableTasks:
+      typeof src.skipUnsolvableTasks === 'boolean'
+        ? src.skipUnsolvableTasks
+        : DEFAULT_AUTORUN_SETTINGS.skipUnsolvableTasks,
   };
 }
 
@@ -1114,6 +1228,18 @@ function normalizeAutoRunState(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const rawSolved = Number(src.solvedCount);
   const rawNext = Number(src.nextActionAt);
+  const rawRetryRound = Number(src.apiRetryRound);
+  const failedTaskList = Array.isArray(src.failedTaskList)
+    ? src.failedTaskList
+        .filter((item) => item && typeof item === 'object' && typeof item.taskKey === 'string')
+        .map((item) => ({
+          taskKey: String(item.taskKey),
+          pos: String(item.pos ?? ''),
+          title: String(item.title ?? ''),
+          reasonCode: String(item.reasonCode ?? ''),
+          message: String(item.message ?? ''),
+        }))
+    : [];
   return {
     active: Boolean(src.active),
     startedAt: Number(src.startedAt) || 0,
@@ -1122,7 +1248,133 @@ function normalizeAutoRunState(raw) {
     phase: typeof src.phase === 'string' && src.phase ? src.phase : 'idle',
     statusText: typeof src.statusText === 'string' ? src.statusText : '',
     nextActionAt: Number.isFinite(rawNext) && rawNext > 0 ? Math.floor(rawNext) : 0,
+    apiRetryRound: Number.isFinite(rawRetryRound) && rawRetryRound >= 0 ? Math.floor(rawRetryRound) : 0,
+    lastAllApiError: typeof src.lastAllApiError === 'string' ? src.lastAllApiError : '',
+    failedTaskList,
   };
+}
+
+function formatRetrySchedulePreview(settings) {
+  const rounds = Math.min(15, Math.max(1, Math.floor(settings.maxApiRetryRounds || 7)));
+  const base = Math.min(300, Math.max(5, Math.round(settings.baseRetryDelaySec || 30)));
+  const maxDelay = Math.max(base, Math.min(1800, Math.max(30, Math.round(settings.maxRetryDelaySec || 420))));
+  const mult = Number.isFinite(settings.retryBackoffMultiplier)
+    ? Math.min(5, Math.max(1, settings.retryBackoffMultiplier))
+    : 1.8;
+
+  const delays = [];
+  for (let i = 0; i < rounds; i++) {
+    delays.push(`${Math.min(maxDelay, Math.round(base * Math.pow(mult, i)))}s`);
+  }
+  return `Schedule: ${delays.join(' -> ')}`;
+}
+
+function renderRetrySchedulePreview(sourceSettings = autoRunSettings) {
+  if (!elements.autoRunRetrySchedulePreview) return;
+  const text = formatRetrySchedulePreview(sourceSettings);
+  elements.autoRunRetrySchedulePreview.textContent = text;
+  elements.autoRunRetrySchedulePreview.title = text;
+}
+
+function getTestKeyFromUrl(urlStr) {
+  let parsed;
+  try {
+    parsed = new URL(String(urlStr || ''));
+  } catch {
+    return '';
+  }
+  if (!/^https?:$/i.test(parsed.protocol)) {
+    return '';
+  }
+  const sp = parsed.searchParams;
+  const pathname = parsed.pathname || '/';
+  const testResultId = (sp.get('testResultId') || '').trim();
+  const tvMatch = pathname.match(/\/tv-([^/]+)/i);
+  const workId = (sp.get('testWorkId') || sp.get('workId') || '').trim();
+
+  if (testResultId) return `test:${testResultId}`;
+  if (tvMatch && tvMatch[1]) return `tv:${tvMatch[1]}`;
+  if (workId) return `work:${workId}`;
+  return `path:${pathname.replace(/\/te\/?$/i, '')}`;
+}
+
+function normalizeSolvedMemoryMapLocal(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  for (const [testKey, entry] of Object.entries(src)) {
+    if (!testKey || !entry || typeof entry !== 'object') continue;
+    out[testKey] = {
+      solved: entry.solved && typeof entry.solved === 'object' && !Array.isArray(entry.solved) ? entry.solved : {},
+      failed: entry.failed && typeof entry.failed === 'object' && !Array.isArray(entry.failed) ? entry.failed : {},
+      updatedAt: Number(entry.updatedAt) || 0,
+    };
+  }
+  return out;
+}
+
+function renderSolvedMemorySummary() {
+  if (!elements.autoRunMemorySummary) return;
+
+  let totalSolved = 0;
+  let totalFailed = 0;
+  for (const entry of Object.values(solvedTasksByTest)) {
+    totalSolved += Object.keys(entry.solved || {}).length;
+    totalFailed += Object.keys(entry.failed || {}).length;
+  }
+
+  let text = `Remembered: ${totalSolved} solved, ${totalFailed} failed`;
+  let title = `Total across ${Object.keys(solvedTasksByTest).length} test(s): ${totalSolved} solved, ${totalFailed} failed`;
+
+  if (activeTabTestKey && solvedTasksByTest[activeTabTestKey]) {
+    const cur = solvedTasksByTest[activeTabTestKey];
+    const curSolved = Object.keys(cur.solved || {}).length;
+    const curFailed = Object.keys(cur.failed || {}).length;
+    if (curSolved !== totalSolved || curFailed !== totalFailed) {
+      text += ` (tab: ${curSolved}/${curFailed})`;
+      title += ` • Current tab (${activeTabTestKey}): ${curSolved} solved, ${curFailed} failed`;
+    } else {
+      title += ` • Current tab: ${activeTabTestKey}`;
+    }
+  }
+
+  elements.autoRunMemorySummary.textContent = text;
+  elements.autoRunMemorySummary.title = title;
+  if (elements.resetSolvedMemoryBtn) {
+    elements.resetSolvedMemoryBtn.disabled = totalSolved === 0 && totalFailed === 0;
+  }
+}
+
+async function refreshActiveTabTestKey() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    activeTabTestKey = tab && typeof tab.url === 'string' ? getTestKeyFromUrl(tab.url) : '';
+  } catch {
+    activeTabTestKey = '';
+  }
+  renderSolvedMemorySummary();
+}
+
+async function handleResetSolvedMemory() {
+  const confirmed = window.confirm(
+    'Clear all remembered solved and failed tasks? Auto-Run will re-solve tasks from scratch.'
+  );
+  if (!confirmed) return;
+
+  elements.resetSolvedMemoryBtn.disabled = true;
+  try {
+    const res = await sendBgMessage({ type: 'CLEAR_SOLVED_MEMORY' });
+    if (res && res.ok) {
+      solvedTasksByTest = {};
+      renderSolvedMemorySummary();
+      showStatus('Solved memory cleared');
+    } else {
+      showStatus(res?.error || 'Failed to clear memory', 'error');
+      renderSolvedMemorySummary();
+    }
+  } catch {
+    showStatus('Failed to clear memory', 'error');
+    renderSolvedMemorySummary();
+  }
 }
 
 function formatAutoRunStatus(state, now = Date.now()) {
@@ -1131,6 +1383,19 @@ function formatAutoRunStatus(state, now = Date.now()) {
     state.nextActionAt > now ? Math.max(1, Math.ceil((state.nextActionAt - now) / 1000)) : 0;
 
   if (state.active) {
+    if (state.phase === 'api_retry_wait') {
+      const round = state.apiRetryRound > 0 ? state.apiRetryRound : 1;
+      const maxRounds = autoRunSettings.maxApiRetryRounds || DEFAULT_AUTORUN_SETTINGS.maxApiRetryRounds;
+      const label =
+        remainingSec > 0
+          ? `ALL APIs FAILED • RETRY ${round}/${maxRounds} IN ${remainingSec}s`
+          : `ALL APIs FAILED • RETRY ${round}/${maxRounds}…`;
+      return {
+        tone: 'api-retry-wait',
+        text: label,
+        title: state.lastAllApiError ? `${label} — ${state.lastAllApiError}` : label,
+      };
+    }
     if (state.phase === 'rpm_wait') {
       return {
         tone: 'waiting',
@@ -1164,6 +1429,15 @@ function formatAutoRunStatus(state, now = Date.now()) {
     };
   }
 
+  if (state.phase === 'finished_with_errors') {
+    const failedCount = Array.isArray(state.failedTaskList) ? state.failedTaskList.length : 0;
+    const text = `DONE WITH ERRORS: ${solved} solved, ${failedCount} FAILED`;
+    return {
+      tone: 'finished-with-errors',
+      text,
+      title: state.statusText ? `${text} — ${state.statusText}` : text,
+    };
+  }
   if (state.phase === 'finished') {
     return { tone: 'finished', text: `Finished (${solved} solved)` };
   }
@@ -1194,10 +1468,10 @@ function updateAutoRunTicker() {
 }
 
 function renderAutoRunStatusOnly(now = Date.now()) {
-  const { tone, text } = formatAutoRunStatus(autoRunState, now);
+  const { tone, text, title } = formatAutoRunStatus(autoRunState, now);
   elements.autoRunStatusBadge.className = `autorun-status-badge ${tone}`;
   elements.autoRunStatusBadge.textContent = text;
-  elements.autoRunStatusBadge.title = text;
+  elements.autoRunStatusBadge.title = title || text;
 }
 
 function renderAutoRunControls() {
@@ -1222,8 +1496,19 @@ function renderAutoRunSettingsInputs(force = false) {
   if (force || document.activeElement !== elements.autoRunMaxPerMin) {
     elements.autoRunMaxPerMin.value = String(autoRunSettings.maxPerMin);
   }
+  if (force || document.activeElement !== elements.autoRunMaxApiRetryRounds) {
+    elements.autoRunMaxApiRetryRounds.value = String(autoRunSettings.maxApiRetryRounds);
+  }
+  if (force || document.activeElement !== elements.autoRunBaseRetryDelaySec) {
+    elements.autoRunBaseRetryDelaySec.value = String(autoRunSettings.baseRetryDelaySec);
+  }
+  if (force || document.activeElement !== elements.autoRunMaxRetryDelaySec) {
+    elements.autoRunMaxRetryDelaySec.value = String(autoRunSettings.maxRetryDelaySec);
+  }
   elements.autoRunStopOnFillError.checked = Boolean(autoRunSettings.stopOnFillError);
   elements.autoRunAutoFinishTest.checked = Boolean(autoRunSettings.autoFinishTest);
+  elements.autoRunSkipUnsolvableTasks.checked = Boolean(autoRunSettings.skipUnsolvableTasks);
+  renderRetrySchedulePreview(autoRunSettings);
 }
 
 async function persistAutoRunSettingsFromInputs() {
@@ -1233,10 +1518,16 @@ async function persistAutoRunSettingsFromInputs() {
     maxPerMin: elements.autoRunMaxPerMin.value,
     stopOnFillError: elements.autoRunStopOnFillError.checked,
     autoFinishTest: elements.autoRunAutoFinishTest.checked,
+    maxApiRetryRounds: elements.autoRunMaxApiRetryRounds.value,
+    baseRetryDelaySec: elements.autoRunBaseRetryDelaySec.value,
+    maxRetryDelaySec: elements.autoRunMaxRetryDelaySec.value,
+    retryBackoffMultiplier: autoRunSettings.retryBackoffMultiplier,
+    skipUnsolvableTasks: elements.autoRunSkipUnsolvableTasks.checked,
   });
 
   autoRunSettings = nextSettings;
   renderAutoRunSettingsInputs(true);
+  renderAutoRunStatusOnly(Date.now());
   await chrome.storage.local.set({ [AUTORUN_SETTINGS_KEY]: autoRunSettings });
   showStatus('Auto-Run saved');
 }
@@ -1328,15 +1619,80 @@ function bindEvents() {
 
   // Auto-Run events
   elements.autoRunToggleBtn.addEventListener('click', toggleAutoRun);
-  for (const inputEl of [elements.autoRunMinSec, elements.autoRunMaxSec, elements.autoRunMaxPerMin]) {
+  for (const inputEl of [
+    elements.autoRunMinSec,
+    elements.autoRunMaxSec,
+    elements.autoRunMaxPerMin,
+    elements.autoRunMaxApiRetryRounds,
+    elements.autoRunBaseRetryDelaySec,
+    elements.autoRunMaxRetryDelaySec,
+  ]) {
     inputEl.addEventListener('change', persistAutoRunSettingsFromInputs);
     inputEl.addEventListener('blur', persistAutoRunSettingsFromInputs);
   }
+  for (const retryInputEl of [
+    elements.autoRunMaxApiRetryRounds,
+    elements.autoRunBaseRetryDelaySec,
+    elements.autoRunMaxRetryDelaySec,
+  ]) {
+    retryInputEl.addEventListener('input', () => {
+      const previewSettings = normalizeAutoRunSettings({
+        ...autoRunSettings,
+        maxApiRetryRounds: retryInputEl === elements.autoRunMaxApiRetryRounds ? retryInputEl.value : elements.autoRunMaxApiRetryRounds.value,
+        baseRetryDelaySec: retryInputEl === elements.autoRunBaseRetryDelaySec ? retryInputEl.value : elements.autoRunBaseRetryDelaySec.value,
+        maxRetryDelaySec: retryInputEl === elements.autoRunMaxRetryDelaySec ? retryInputEl.value : elements.autoRunMaxRetryDelaySec.value,
+      });
+      renderRetrySchedulePreview(previewSettings);
+    });
+  }
   elements.autoRunStopOnFillError.addEventListener('change', persistAutoRunSettingsFromInputs);
   elements.autoRunAutoFinishTest.addEventListener('change', persistAutoRunSettingsFromInputs);
+  elements.autoRunSkipUnsolvableTasks.addEventListener('change', persistAutoRunSettingsFromInputs);
+  if (elements.resetSolvedMemoryBtn) {
+    elements.resetSolvedMemoryBtn.addEventListener('click', handleResetSolvedMemory);
+  }
 
   // Providers toolbar
   elements.addProviderBtn.addEventListener('click', () => openProviderForm(null));
+  if (elements.lockAutoSwitchCb) {
+    elements.lockAutoSwitchCb.addEventListener('change', async () => {
+      const nextDisabled = elements.lockAutoSwitchCb.checked;
+      if (elements.lockAutoSwitchPill) {
+        elements.lockAutoSwitchPill.classList.toggle('is-locked', nextDisabled);
+      }
+      const res = await sendBgMessage({
+        type: 'SET_AUTO_SWITCH_DISABLED',
+        disabled: nextDisabled,
+      });
+      if (res.ok) {
+        showStatus(
+          nextDisabled ? '🔒 Auto-Switch locked' : '🔓 Auto-Switch unlocked',
+          nextDisabled ? 'warn' : 'success'
+        );
+      } else {
+        elements.lockAutoSwitchCb.checked = !nextDisabled;
+        if (elements.lockAutoSwitchPill) {
+          elements.lockAutoSwitchPill.classList.toggle('is-locked', !nextDisabled);
+        }
+        showStatus(res.error || 'Update failed', 'error');
+      }
+    });
+  }
+  if (elements.enableAllProvidersBtn) {
+    elements.enableAllProvidersBtn.addEventListener('click', async () => {
+      elements.enableAllProvidersBtn.disabled = true;
+      try {
+        const res = await sendBgMessage({ type: 'ENABLE_ALL_PROFILES' });
+        if (res.ok) {
+          showStatus('All providers enabled');
+        } else {
+          showStatus(res.error || 'Failed to enable all', 'error');
+        }
+      } finally {
+        renderActiveStrip();
+      }
+    });
+  }
   elements.resetStatusesBtn.addEventListener('click', async () => {
     const res = await sendBgMessage({ type: 'RESET_PROFILE_STATUSES' });
     if (res.ok) {
@@ -1450,10 +1806,15 @@ function bindEvents() {
     if (changes[AUTORUN_SETTINGS_KEY]) {
       autoRunSettings = normalizeAutoRunSettings(changes[AUTORUN_SETTINGS_KEY].newValue);
       renderAutoRunSettingsInputs();
+      renderAutoRunStatusOnly(Date.now());
     }
     if (changes[AUTORUN_STATE_KEY]) {
       autoRunState = normalizeAutoRunState(changes[AUTORUN_STATE_KEY].newValue);
       renderAutoRunControls();
+    }
+    if (changes[SOLVED_TASKS_STORAGE_KEY]) {
+      solvedTasksByTest = normalizeSolvedMemoryMapLocal(changes[SOLVED_TASKS_STORAGE_KEY].newValue);
+      renderSolvedMemorySummary();
     }
   });
 }
@@ -1471,6 +1832,7 @@ async function init() {
         STORAGE_KEYS.LOGS,
         AUTORUN_SETTINGS_KEY,
         AUTORUN_STATE_KEY,
+        SOLVED_TASKS_STORAGE_KEY,
       ])) || {};
 
     fetchedModelsByProvider = normalizeFetchedModelsMap(stored[STORAGE_KEYS.FETCHED_MODELS]);
@@ -1479,10 +1841,13 @@ async function init() {
     currentLogs = Array.isArray(stored[STORAGE_KEYS.LOGS]) ? stored[STORAGE_KEYS.LOGS] : [];
     autoRunSettings = normalizeAutoRunSettings(stored[AUTORUN_SETTINGS_KEY]);
     autoRunState = normalizeAutoRunState(stored[AUTORUN_STATE_KEY]);
+    solvedTasksByTest = normalizeSolvedMemoryMapLocal(stored[SOLVED_TASKS_STORAGE_KEY]);
 
     renderActiveStrip();
     renderAutoRunSettingsInputs(true);
     renderAutoRunControls();
+    renderSolvedMemorySummary();
+    void refreshActiveTabTestKey();
     renderProvidersList();
     renderBudget(currentBudget, true);
     renderLogs(currentLogs);
@@ -1498,6 +1863,7 @@ async function init() {
     renderActiveStrip();
     renderAutoRunSettingsInputs(true);
     renderAutoRunControls();
+    renderSolvedMemorySummary();
     renderProvidersList();
     renderBudget(DEFAULT_BUDGET, true);
     renderLogs([]);

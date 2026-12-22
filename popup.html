@@ -98,6 +98,49 @@
         </div>
       </div>
 
+      <div class="autorun-grid">
+        <div class="compact-field">
+          <label for="autoRunMaxApiRetryRounds">API retry rounds</label>
+          <input
+            id="autoRunMaxApiRetryRounds"
+            type="number"
+            min="1"
+            max="15"
+            step="1"
+            value="7"
+            title="Retry rounds on all-API fail (1–15)"
+          />
+        </div>
+        <div class="compact-field">
+          <label for="autoRunBaseRetryDelaySec">First wait (sec)</label>
+          <input
+            id="autoRunBaseRetryDelaySec"
+            type="number"
+            min="5"
+            max="300"
+            step="1"
+            value="30"
+            title="First retry wait in seconds (5–300)"
+          />
+        </div>
+        <div class="compact-field">
+          <label for="autoRunMaxRetryDelaySec">Max wait (sec)</label>
+          <input
+            id="autoRunMaxRetryDelaySec"
+            type="number"
+            min="30"
+            max="1800"
+            step="1"
+            value="420"
+            title="Max retry wait in seconds (30–1800)"
+          />
+        </div>
+      </div>
+
+      <p id="autoRunRetrySchedulePreview" class="autorun-schedule-hint" aria-live="polite">
+        Schedule: 30s -&gt; 54s -&gt; 97s -&gt; 175s -&gt; 315s -&gt; 420s -&gt; 420s
+      </p>
+
       <div class="autorun-checks">
         <label class="autorun-check-label" for="autoRunStopOnFillError">
           <input id="autoRunStopOnFillError" type="checkbox" checked />
@@ -107,6 +150,24 @@
           <input id="autoRunAutoFinishTest" type="checkbox" />
           <span>Auto-click &quot;Finish Test&quot; at the end</span>
         </label>
+        <label class="autorun-check-label" for="autoRunSkipUnsolvableTasks">
+          <input id="autoRunSkipUnsolvableTasks" type="checkbox" checked />
+          <span>Skip unsolvable tasks &amp; warn at end</span>
+        </label>
+      </div>
+
+      <div class="autorun-memory-row">
+        <span id="autoRunMemorySummary" class="autorun-memory-text" title="Remembered tasks across tests">
+          Remembered: 0 solved, 0 failed
+        </span>
+        <button
+          id="resetSolvedMemoryBtn"
+          type="button"
+          class="subtle-btn danger-hover"
+          title="Clear remembered solved and failed tasks so Auto-Run can re-solve them from scratch"
+        >
+          Reset Solved
+        </button>
       </div>
     </section>
 
@@ -130,6 +191,27 @@
             + Add Provider
           </button>
         </div>
+      </div>
+
+      <!-- Test-Mode / Auto-Switch Lock Bar -->
+      <div class="providers-test-bar">
+        <label
+          id="lockAutoSwitchPill"
+          class="lock-autoswitch-pill"
+          for="lockAutoSwitchCb"
+          title="Test mode: never auto-switch to other APIs on error or images"
+        >
+          <input id="lockAutoSwitchCb" type="checkbox" />
+          <span>&#x1F512; Lock Active (No Auto-Switch)</span>
+        </label>
+        <button
+          id="enableAllProvidersBtn"
+          type="button"
+          class="subtle-btn"
+          title="Re-enable all provider profiles"
+        >
+          Enable All
+        </button>
       </div>
 
       <!-- Scrollable List View -->

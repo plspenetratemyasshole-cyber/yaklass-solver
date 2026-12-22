@@ -42,6 +42,7 @@
   ].join(', ');
 
   const CUSTOM_DROPDOWN_LIST_SELECTOR = [
+    '.ykl-select__menu',
     '.ykl-select__list',
     '.ykl-select__options',
     '.ykl-select__dropdown',
@@ -135,7 +136,14 @@
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
     if (safeMatches(el, '.MathJax_Input, .gxst-formula-textbox')) return true;
-    return Boolean(safeClosest(el, '.MathJax, .MathJax_SVG, .MathJax_Display, .gxst-formula-box-wrap'));
+    return Boolean(safeClosest(el, '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display, .gxst-formula-box-wrap'));
+  }
+
+  function isMathJaxFormulaSelect(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.tagName !== 'SELECT') return false;
+    if (safeMatches(el, '.MathJax_Input, .gxst-formula-select')) return true;
+    return Boolean(safeClosest(el, '.MathJax, .MathJax_SVG, .MathJax_Display, .MathJax_SVG_Display, .gxst-formula-box-wrap'));
   }
 
   function isSafeInteractiveFallbackTarget(el) {
@@ -265,7 +273,7 @@
         : String(input ?? '');
 
     let cleaned = raw
-      .replace(/\u00A0/g, ' ')
+      .replace(/[\u00A0\u202F\u2007]/g, ' ')
       .replace(/[\u200B-\u200D\uFEFF]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -540,7 +548,7 @@
       return nameMatches.find(isMathJaxFormulaInput) || nameMatches[0];
     }
 
-    // 5. Cross-match YaKlass id <-> name pairs ("e30r4" <-> "e30r4|tb")
+    // 5. Cross-match YaKlass id <-> name pairs ("e30r4" <-> "e30r4|tb" / "e30r4|dd")
     if (!idStr.includes('|')) {
       const escapedTb = cssEscape(`${idStr}|tb`);
       const byTbName = safeQuerySelectorAll(document, `[name="${escapedTb}"]`).filter(
@@ -549,12 +557,19 @@
       if (byTbName.length > 0) {
         return byTbName.find(isMathJaxFormulaInput) || byTbName[0];
       }
-      const byPrefixMathInput = safeQuerySelector(
-        document,
-        `input.MathJax_Input[name^="${escaped}|"], input.gxst-formula-textbox[name^="${escaped}|"]`
+      const escapedDd = cssEscape(`${idStr}|dd`);
+      const byDdName = safeQuerySelectorAll(document, `[name="${escapedDd}"]`).filter(
+        isSafeInteractiveFallbackTarget
       );
-      if (byPrefixMathInput && isSafeInteractiveFallbackTarget(byPrefixMathInput)) {
-        return byPrefixMathInput;
+      if (byDdName.length > 0) {
+        return byDdName.find(isMathJaxFormulaSelect) || byDdName[0];
+      }
+      const byPrefixMathControl = safeQuerySelector(
+        document,
+        `input.MathJax_Input[name^="${escaped}|"], input.gxst-formula-textbox[name^="${escaped}|"], select.MathJax_Input[name^="${escaped}|"], select.gxst-formula-select[name^="${escaped}|"], .MathJax select[name^="${escaped}|"], .gxst-formula-box-wrap select[name^="${escaped}|"]`
+      );
+      if (byPrefixMathControl && isSafeInteractiveFallbackTarget(byPrefixMathControl)) {
+        return byPrefixMathControl;
       }
     } else {
       const baseId = idStr.split('|')[0];
@@ -574,7 +589,11 @@
   function findFieldElement(fieldId, answer = null) {
     if (fieldId === null || fieldId === undefined || fieldId === '') return null;
     const rawStr = String(fieldId).trim();
-    const idStr = rawStr.replace(/^\[INPUT:([^\]]+)\]$/i, '$1').trim() || rawStr;
+    const idStr =
+      rawStr
+        .replace(/^\[(?:INPUT|SELECT):([^\]]+)\]$/i, '$1')
+        .replace(/^\[\[([^\]]+)\]\]$/, '$1')
+        .trim() || rawStr;
     const escaped = cssEscape(idStr);
 
     if (idStr.startsWith('radio_group_') && answer) {
@@ -1543,7 +1562,19 @@
 
     dispatchInputEvent(selectEl, 'insertReplacementText', matchedOption.value);
     dispatchChangeEvent(selectEl);
-    triggerBlur(selectEl);
+    if (isMathJaxFormulaSelect(selectEl)) {
+      try {
+        if (typeof selectEl.blur === 'function' && document.activeElement === selectEl) {
+          selectEl.blur();
+        }
+      } catch {
+        // Ignore blur errors
+      }
+      dispatchFocusEvent(selectEl, 'blur', true);
+      dispatchFocusEvent(selectEl, 'focusout', true);
+    } else {
+      triggerBlur(selectEl);
+    }
 
     const verified =
       selectEl.selectedIndex === matchedIndex || selectEl.value === matchedOption.value;
@@ -1559,8 +1590,8 @@
 
   function doesTriggerTextMatchOption(triggerText, targetText) {
     if (!triggerText || !targetText) return false;
-    const tLow = triggerText.toLowerCase();
-    const gLow = targetText.toLowerCase();
+    const tLow = normalizeOptionText(triggerText).toLowerCase();
+    const gLow = normalizeOptionText(targetText).toLowerCase();
     if (tLow === gLow || tLow.includes(gLow)) return true;
 
     const tFold = normalizeOptionText(triggerText, { foldYo: true }).toLowerCase();
@@ -1718,6 +1749,7 @@
     if (el.tagName === 'SELECT') {
       selectEl = el;
       wrapperEl =
+        safeClosest(el, '.ykl-select') ||
         (mapped && mapped.wrapperEl && mapped.wrapperEl.isConnected ? mapped.wrapperEl : null) ||
         safeClosest(el, CUSTOM_DROPDOWN_WRAPPER_SELECTOR);
       hiddenInputEl =
@@ -1728,17 +1760,19 @@
         (mapped && mapped.listboxEl && mapped.listboxEl.isConnected ? mapped.listboxEl : null) ||
         (wrapperEl ? findLinkedListbox(wrapperEl) : null);
     } else {
-      wrapperEl = el;
+      wrapperEl = safeMatches(el, '.ykl-select')
+        ? el
+        : safeClosest(el, '.ykl-select') || el;
       selectEl =
-        (mapped && mapped.selectEl && mapped.selectEl.isConnected ? mapped.selectEl : null) ||
-        safeQuerySelector(el, 'select');
+        safeQuerySelector(wrapperEl, 'select') ||
+        (mapped && mapped.selectEl && mapped.selectEl.isConnected ? mapped.selectEl : null);
       hiddenInputEl =
         (mapped && mapped.hiddenInputEl && mapped.hiddenInputEl.isConnected
           ? mapped.hiddenInputEl
-          : null) || safeQuerySelector(el, 'input[type="hidden"]');
+          : null) || safeQuerySelector(wrapperEl, 'input[type="hidden"]');
       linkedListbox =
         (mapped && mapped.listboxEl && mapped.listboxEl.isConnected ? mapped.listboxEl : null) ||
-        findLinkedListbox(el);
+        findLinkedListbox(wrapperEl);
     }
 
     // Strategy A: Custom dropdown widget or wrapped <select>
