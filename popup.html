@@ -5,6 +5,41 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>YaKlass QA Assistant</title>
   <link rel="stylesheet" href="popup.css" />
+  <style>
+    .tier-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 9px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      flex-shrink: 0;
+      line-height: 1.35;
+    }
+    .tier-pill.tier-ultra {
+      background: linear-gradient(135deg, #fef3c7, #ede9fe);
+      border: 1px solid #c084fc;
+      color: #6d28d9;
+    }
+    .tier-pill.tier-pro {
+      background: linear-gradient(135deg, #ecfdf5, #fef9c3);
+      border: 1px solid #eab308;
+      color: #854d0e;
+    }
+    .tier-pill.tier-plus {
+      background: #eff6ff;
+      border: 1px solid #93c5fd;
+      color: #1d4ed8;
+    }
+    .tier-pill.tier-free {
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      color: #64748b;
+    }
+  </style>
 </head>
 <body>
   <main class="popup">
@@ -218,7 +253,14 @@
       <div id="providersListView" class="providers-list-wrapper">
         <div id="providersList" class="providers-list" role="list"></div>
         <div id="providersEmptyState" class="empty-state hidden">
-          No providers configured yet. Click <strong>+ Add Provider</strong> to get started.
+          <p class="empty-state-text">No providers configured yet. Click <strong>+ Add Provider</strong> or connect your browser Gemini session in one click.</p>
+          <button
+            id="quickConnectGeminiWebBtn"
+            type="button"
+            class="quick-connect-btn"
+          >
+            + Connect Browser Gemini (Free, No Key)
+          </button>
         </div>
       </div>
 
@@ -246,7 +288,7 @@
           </div>
         </div>
 
-        <div class="field">
+        <div id="formApiKeySection" class="field">
           <div class="label-row">
             <label for="formApiKey">API Key</label>
             <div class="api-key-actions">
@@ -278,6 +320,57 @@
               Show
             </button>
           </div>
+        </div>
+
+        <div id="formBrowserSessionSection" class="browser-session-box hidden">
+          <div class="browser-session-title">Browser Session</div>
+          <div class="field">
+            <label for="formAccountSelect">Google Account</label>
+            <div class="input-with-action">
+              <select id="formAccountSelect">
+                <option value="">— Нажмите «Найти аккаунты» —</option>
+              </select>
+              <button
+                id="scanGeminiAccountsBtn"
+                type="button"
+                class="secondary-btn"
+                title="Scan logged-in Google/Gmail accounts in this browser"
+              >
+                Найти аккаунты
+              </button>
+            </div>
+            <p id="geminiAccountScanStatus" class="field-hint hidden" role="status" aria-live="polite"></p>
+          </div>
+          <div class="field">
+            <label for="formAccountIndex">Manual Account Index (0–9)</label>
+            <input
+              id="formAccountIndex"
+              type="number"
+              min="0"
+              max="9"
+              step="1"
+              value="0"
+              style="max-width: 90px;"
+            />
+            <span class="field-hint">Запасной вариант: 0 = /u/0, 1 = /u/1</span>
+          </div>
+          <div class="browser-session-check-wrap">
+            <label class="autorun-check-label" for="formAutoDeleteChat">
+              <input id="formAutoDeleteChat" type="checkbox" checked />
+              <span>Temporary chat &amp; auto-delete</span>
+            </label>
+            <span class="field-hint">Не сохранять разовые запросы в историю Gemini</span>
+          </div>
+          <div class="browser-session-actions">
+            <button
+              id="checkGeminiSessionBtn"
+              type="button"
+              class="secondary-btn"
+            >
+              Check Google Session
+            </button>
+          </div>
+          <p id="geminiSessionStatus" class="field-hint hidden" role="status" aria-live="polite"></p>
         </div>
 
         <div id="formBaseUrlSection" class="field">
@@ -324,10 +417,13 @@
             autocomplete="off"
             spellcheck="false"
           />
+          <p id="formGeminiWebReasoningHint" class="field-hint hidden">
+            В веб-версии глубина рассуждений зависит от выбранной модели (Авто / Helium / Neon).
+          </p>
           <p id="formFetchStatus" class="field-hint hidden" role="status" aria-live="polite"></p>
         </div>
 
-        <div class="form-row-2 align-center">
+        <div id="formReasoningVisionRow" class="form-row-2 align-center">
           <div class="field" id="formReasoningField">
             <label for="formReasoningLevel">Reasoning Level</label>
             <select id="formReasoningLevel">
@@ -349,7 +445,7 @@
           </label>
         </div>
 
-        <div class="form-row-2">
+        <div id="formPricingRow" class="form-row-2">
           <div class="field">
             <label for="formInputPrice">Input ($/1M)</label>
             <input

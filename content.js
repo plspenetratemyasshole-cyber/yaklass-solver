@@ -20,6 +20,7 @@
   const DEFAULT_FETCHED_MODELS_STORAGE_KEY = 'qaFetchedModels';
   const PROVIDER_ORDER = [
     'gemini',
+    'gemini_web',
     'mistral',
     'openrouter',
     'groq',
@@ -129,7 +130,23 @@
   let settingsDraggedPosition = null; // { left, top } once dragged
   let settingsConfirmResetSolved = false;
   let settingsFormBaseUrlExpanded = true;
+  let settingsFormAccountEmail = '';
+  let settingsFormAccountTier = '';
+  let settingsFormModelLabel = '';
+  let settingsScannedGeminiAccounts = [];
+  let settingsGeminiAccountsScannedInForm = false;
+  let settingsIsScanningGeminiAccounts = false;
+  let settingsLastAutoSuggestedGeminiName = '';
   const expandedSettingsLogIds = new Set();
+
+  const GEMINI_WEB_HEX_MODEL_RE = /^[0-9a-f]{16}$/;
+  const GEMINI_WEB_AUTO_MODEL_ENTRY = Object.freeze({
+    id: 'auto',
+    name: 'Auto',
+    subtitle: '',
+    label: 'Auto (модель по умолчанию)',
+    isThinking: false,
+  });
 
   /** @type {Record<string, HTMLElement | HTMLButtonElement | null>} */
   const ui = {
@@ -189,6 +206,7 @@
     spProvidersListView: null,
     spProvidersList: null,
     spProvidersEmptyState: null,
+    spQuickConnectGeminiWebBtn: null,
     spProviderForm: null,
     spProviderFormTitle: null,
     spCancelProviderTopBtn: null,
@@ -196,10 +214,20 @@
     spSaveProviderBtn: null,
     spFormProviderType: null,
     spFormProviderName: null,
+    spFormApiKeySection: null,
     spFormApiKey: null,
     spProviderKeyHint: null,
     spProviderKeyLink: null,
     spToggleFormKeyBtn: null,
+    spFormBrowserSessionSection: null,
+    spFormAccountSelect: null,
+    spScanGeminiAccountsBtn: null,
+    spGeminiAccountScanStatus: null,
+    spFormAccountIndex: null,
+    spFormAutoDeleteChat: null,
+    spCheckGeminiSessionBtn: null,
+    spGeminiSessionStatus: null,
+    spFormBaseUrlSection: null,
     spFormBaseUrl: null,
     spFormBaseUrlInputWrap: null,
     spFormBaseUrlCollapsedHint: null,
@@ -211,8 +239,12 @@
     spFormFetchModelsBtn: null,
     spFormCustomModelInput: null,
     spFormFetchStatus: null,
+    spFormGeminiWebReasoningHint: null,
+    spFormReasoningVisionRow: null,
+    spFormReasoningField: null,
     spFormReasoningLevel: null,
     spFormSupportsVision: null,
+    spFormPricingRow: null,
     spFormInputPrice: null,
     spFormOutputPrice: null,
     spFormErrorHint: null,
@@ -341,6 +373,130 @@
     }
   }
 
+  function isGeminiWebProviderType(providerType) {
+    if (providerType === 'gemini_web') return true;
+    const preset = getPreset(providerType);
+    return Boolean(preset && (preset.protocol === 'gemini_web' || preset.requiresApiKey === false));
+  }
+
+  function isGeminiWebProfile(profile) {
+    if (!profile || typeof profile !== 'object') return false;
+    return profile.protocol === 'gemini_web' || isGeminiWebProviderType(profile.providerType);
+  }
+
+  function isProfileConfigured(profile) {
+    if (!profile || typeof profile !== 'object' || profile.enabled === false) return false;
+    if (isGeminiWebProfile(profile)) return true;
+    return typeof profile.apiKey === 'string' && String(profile.apiKey).trim().length > 0;
+  }
+
+  function normalizeAccountIndexLocal(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 0;
+    return Math.min(9, Math.max(0, Math.floor(num)));
+  }
+
+  function getFetchedModelsCacheKeyLocal(providerType, accountIndex = 0) {
+    if (isGeminiWebProviderType(providerType)) {
+      return `gemini_web:u${normalizeAccountIndexLocal(accountIndex)}`;
+    }
+    return providerType;
+  }
+
+  function normalizeModelEntryLocal(item) {
+    if (typeof item === 'string') {
+      const clean = item.trim();
+      if (!clean) return null;
+      if (clean === 'auto') {
+        return { ...GEMINI_WEB_AUTO_MODEL_ENTRY };
+      }
+      return { id: clean, name: clean, subtitle: '', label: clean, isThinking: false };
+    }
+    if (item && typeof item === 'object') {
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id) return null;
+      if (id === 'auto') {
+        return {
+          id: 'auto',
+          name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'Auto',
+          subtitle: typeof item.subtitle === 'string' ? item.subtitle.trim() : '',
+          label:
+            typeof item.label === 'string' && item.label.trim()
+              ? item.label.trim()
+              : 'Auto (модель по умолчанию)',
+          isThinking: false,
+        };
+      }
+      const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+      const subtitle = typeof item.subtitle === 'string' ? item.subtitle.trim() : '';
+      const label =
+        typeof item.label === 'string' && item.label.trim()
+          ? item.label.trim()
+          : subtitle && subtitle.toLowerCase() !== name.toLowerCase()
+            ? `${name} — ${subtitle}`
+            : name;
+      return {
+        id,
+        name,
+        subtitle,
+        label,
+        isThinking: Boolean(item.isThinking),
+      };
+    }
+    return null;
+  }
+
+  function getTierBadgeMetaLocal(rawTier) {
+    const clean = typeof rawTier === 'string' ? rawTier.trim() : '';
+    if (!clean) return null;
+    const lower = clean.toLowerCase();
+    if (lower === 'unknown') return null;
+    if (lower === 'ultra') return { tier: 'Ultra', upper: 'ULTRA', className: 'tier-ultra' };
+    if (lower === 'pro') return { tier: 'Pro', upper: 'PRO', className: 'tier-pro' };
+    if (lower === 'plus') return { tier: 'Plus', upper: 'PLUS', className: 'tier-plus' };
+    if (lower === 'free') return { tier: 'Free', upper: 'FREE', className: 'tier-free' };
+    return { tier: clean, upper: clean.toUpperCase(), className: 'tier-free' };
+  }
+
+  function getDisplayModelLabelLocal(profile) {
+    if (!profile || typeof profile !== 'object') return '—';
+    const rawModel = typeof profile.model === 'string' ? profile.model.trim() : '';
+    if (isGeminiWebProfile(profile)) {
+      if (typeof profile.modelLabel === 'string' && profile.modelLabel.trim()) {
+        return profile.modelLabel.trim();
+      }
+      const cacheKey = getFetchedModelsCacheKeyLocal('gemini_web', profile.accountIndex);
+      const cachedList = Array.isArray(fetchedModelsByProvider[cacheKey])
+        ? fetchedModelsByProvider[cacheKey]
+        : [];
+      const matched = cachedList.find((m) => m && m.id === rawModel);
+      if (matched) {
+        return matched.name || matched.label || rawModel;
+      }
+      if (!rawModel || rawModel.toLowerCase() === 'auto') {
+        return 'Auto';
+      }
+      if (GEMINI_WEB_HEX_MODEL_RE.test(rawModel)) {
+        return `${rawModel.slice(0, 8)}…`;
+      }
+      return rawModel;
+    }
+    return rawModel || '—';
+  }
+
+  function formatBrowserSessionLabel(profile) {
+    const idx = normalizeAccountIndexLocal(profile?.accountIndex);
+    const email = typeof profile?.accountEmail === 'string' ? profile.accountEmail.trim() : '';
+    if (email) {
+      return profile?.autoDeleteChat !== false
+        ? `${email} (/u/${idx}) • Temp`
+        : `${email} (/u/${idx})`;
+    }
+    return profile?.autoDeleteChat !== false
+      ? `Browser /u/${idx} • Temp Chat`
+      : `Browser /u/${idx}`;
+  }
+
   function getActiveProfile(store) {
     const profiles = Array.isArray(store?.profiles) ? store.profiles : [];
     if (profiles.length === 0) return null;
@@ -349,7 +505,7 @@
     const activeId = typeof store?.activeProfileId === 'string' ? store.activeProfileId : '';
     return (
       (activeId ? enabledProfiles.find((p) => p.id === activeId) : null) ||
-      enabledProfiles.find((p) => p.apiKey && String(p.apiKey).trim()) ||
+      enabledProfiles.find((p) => isProfileConfigured(p)) ||
       enabledProfiles[0] ||
       null
     );
@@ -402,9 +558,13 @@
         ui.providerChip.classList.add('empty');
       } else {
         const name = active.name || active.providerType || 'Provider';
-        const model = active.model || 'unknown';
+        const model = getDisplayModelLabelLocal(active);
         const shortName = getShortProviderLabel(name);
-        ui.providerChipLabel.textContent = isLocked ? `🔒 ${shortName}` : shortName;
+        const chipBase =
+          isGeminiWebProfile(active) && model && model !== '—'
+            ? `${shortName} · ${model}`
+            : shortName;
+        ui.providerChipLabel.textContent = isLocked ? `🔒 ${chipBase}` : chipBase;
         if (isLocked) {
           ui.providerChip.classList.add('locked');
         }
@@ -417,11 +577,18 @@
         } else if (status === 'invalid') {
           ui.providerChip.classList.add('invalid');
           ui.providerChip.title = `${name} • ${model} (invalid key)${lockSuffix}`;
-        } else if (!active.apiKey) {
+        } else if (!isProfileConfigured(active)) {
           ui.providerChip.classList.add('empty');
           ui.providerChip.title = `${name} • ${model} (no API key)${lockSuffix}`;
         } else {
-          ui.providerChip.title = `${name} • ${model}${lockSuffix}`;
+          const tierSuffix =
+            isGeminiWebProfile(active) && active.accountTier
+              ? ` [${String(active.accountTier).toUpperCase()}]`
+              : '';
+          const credHint = isGeminiWebProfile(active)
+            ? ` (${formatBrowserSessionLabel(active)}${tierSuffix})`
+            : '';
+          ui.providerChip.title = `${name} • ${model}${credHint}${lockSuffix}`;
         }
       }
     }
@@ -2616,6 +2783,38 @@
       background: #f8fafc;
       border: 1px dashed #cbd5e1;
       border-radius: 7px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .yk-sp-empty-text {
+      margin: 0;
+    }
+
+    .yk-sp-quick-connect-btn {
+      height: 30px;
+      padding: 0 12px;
+      border: 1px solid #059669;
+      border-radius: 7px;
+      background: #059669;
+      color: #ffffff;
+      font-size: 11.5px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .yk-sp-quick-connect-btn:hover:not(:disabled) {
+      background: #047857;
+      border-color: #047857;
+    }
+
+    .yk-sp-quick-connect-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
     }
 
     .yk-sp-provider-row {
@@ -2775,6 +2974,98 @@
     .yk-sp-masked-key.missing {
       color: #dc2626;
       font-weight: 700;
+    }
+
+    .yk-sp-session-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 5px;
+      border-radius: 999px;
+      background: #ecfdf5;
+      border: 1px solid #a7f3d0;
+      color: #059669;
+      font-size: 9px;
+      font-weight: 700;
+      white-space: nowrap;
+      max-width: 195px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 0;
+    }
+
+    .yk-sp-tier-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 9px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      white-space: nowrap;
+      flex-shrink: 0;
+      line-height: 1.35;
+    }
+
+    .yk-sp-tier-pill.tier-ultra {
+      background: linear-gradient(135deg, #fef3c7, #ede9fe);
+      border: 1px solid #c084fc;
+      color: #6d28d9;
+    }
+
+    .yk-sp-tier-pill.tier-pro {
+      background: linear-gradient(135deg, #ecfdf5, #fef9c3);
+      border: 1px solid #eab308;
+      color: #854d0e;
+    }
+
+    .yk-sp-tier-pill.tier-plus {
+      background: #eff6ff;
+      border: 1px solid #93c5fd;
+      color: #1d4ed8;
+    }
+
+    .yk-sp-tier-pill.tier-free {
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      color: #64748b;
+    }
+
+    .yk-sp-browser-session-box {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      border-radius: 7px;
+      background: #f0fdf4;
+      border: 1px solid #a7f3d0;
+    }
+
+    .yk-sp-browser-session-title {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #065f46;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .yk-sp-browser-session-check-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .yk-sp-browser-session-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .yk-sp-session-status-link {
+      color: #2563eb;
+      font-weight: 600;
+      text-decoration: underline;
+      margin-left: 4px;
     }
 
     .yk-sp-model-badge {
@@ -4136,9 +4427,31 @@
     if (typeof raw === 'object') {
       const out = {};
       for (const [key, list] of Object.entries(raw)) {
-        if (Array.isArray(list)) {
+        if (!Array.isArray(list)) continue;
+        if (key.startsWith('gemini_web')) {
+          const seen = new Set();
+          const normalized = [];
+          for (const item of list) {
+            const entry = normalizeModelEntryLocal(item);
+            if (entry && !seen.has(entry.id)) {
+              seen.add(entry.id);
+              normalized.push(entry);
+            }
+          }
+          out[key] = normalized;
+        } else {
           out[key] = Array.from(
-            new Set(list.filter((item) => typeof item === 'string' && item.trim()).map((s) => s.trim()))
+            new Set(
+              list
+                .map((item) =>
+                  typeof item === 'string'
+                    ? item.trim()
+                    : item && typeof item.id === 'string'
+                      ? item.id.trim()
+                      : ''
+                )
+                .filter(Boolean)
+            )
           );
         }
       }
@@ -4461,7 +4774,8 @@
     }
     const statusInfo = getProfileStatusInfo(active, true, now);
     ui.settingsHeaderDot.classList.add(statusInfo.key);
-    const label = `${isLocked ? '🔒 ' : ''}${active.name || 'Provider'} • ${active.model || '—'}`;
+    const modelDisplay = getDisplayModelLabelLocal(active);
+    const label = `${isLocked ? '🔒 ' : ''}${active.name || 'Provider'} • ${modelDisplay}`;
     ui.settingsHeaderActive.textContent = `${isLocked ? '🔒 ' : ''}${active.name || 'Provider'}`;
     ui.settingsHeaderActive.title = isLocked ? `${label} [LOCKED: no auto-switch]` : label;
   }
@@ -4496,9 +4810,19 @@
       return;
     }
 
-    const label = `${isLocked ? '🔒 ' : ''}${active.name || 'Provider'} • ${active.model || '—'}`;
+    const modelDisplay = getDisplayModelLabelLocal(active);
+    const label = `${isLocked ? '🔒 ' : ''}${active.name || 'Provider'} • ${modelDisplay}`;
     ui.spActiveLabel.textContent = label;
-    ui.spActiveLabel.title = `${label}${active.apiKey ? ` (${maskApiKeyLocal(active.apiKey)})` : ' (No API key)'}${isLocked ? ' [LOCKED: no auto-switch]' : ''}`;
+    const tierSuffix =
+      isGeminiWebProfile(active) && active.accountTier
+        ? ` [${String(active.accountTier).toUpperCase()}]`
+        : '';
+    const credHint = isGeminiWebProfile(active)
+      ? ` (${formatBrowserSessionLabel(active)}${tierSuffix})`
+      : active.apiKey
+        ? ` (${maskApiKeyLocal(active.apiKey)})`
+        : ' (No API key)';
+    ui.spActiveLabel.title = `${label}${credHint}${isLocked ? ' [LOCKED: no auto-switch]' : ''}`;
 
     const statusInfo = getProfileStatusInfo(active, true, now);
     ui.spActiveDot.classList.add(statusInfo.key);
@@ -4511,9 +4835,7 @@
     if (!ui.spProvidersList || !ui.spProvidersEmptyState || !ui.spProvidersCountBadge) return;
     const profiles = Array.isArray(currentProfilesStore.profiles) ? currentProfilesStore.profiles : [];
     const activeProfileId = currentProfilesStore.activeProfileId || '';
-    const readyCount = profiles.filter(
-      (p) => p && p.enabled !== false && p.apiKey && String(p.apiKey).trim()
-    ).length;
+    const readyCount = profiles.filter((p) => isProfileConfigured(p)).length;
     ui.spProvidersCountBadge.textContent = profiles.length > 0 ? `${readyCount}/${profiles.length}` : '0';
 
     ui.spProvidersList.textContent = '';
@@ -4618,19 +4940,41 @@
         lineTop.appendChild(visionEl);
       }
 
-      const keyEl = document.createElement('span');
-      const masked = maskApiKeyLocal(profile.apiKey);
-      keyEl.className = masked ? 'yk-sp-masked-key' : 'yk-sp-masked-key missing';
-      keyEl.textContent = masked || 'No key';
-      lineTop.appendChild(keyEl);
+      if (isGeminiWebProfile(profile)) {
+        const sessionPill = document.createElement('span');
+        sessionPill.className = 'yk-sp-session-pill';
+        const sessionLabel = formatBrowserSessionLabel(profile);
+        sessionPill.textContent = sessionLabel;
+        sessionPill.title = `${sessionLabel} — Uses your logged-in Google Gemini browser session (no API key needed)`;
+        lineTop.appendChild(sessionPill);
+
+        const tierMeta = getTierBadgeMetaLocal(profile.accountTier);
+        if (tierMeta) {
+          const tierPill = document.createElement('span');
+          tierPill.className = `yk-sp-tier-pill ${tierMeta.className}`;
+          tierPill.textContent = tierMeta.upper;
+          tierPill.title = `Gemini subscription tier: ${tierMeta.tier}`;
+          lineTop.appendChild(tierPill);
+        }
+      } else {
+        const keyEl = document.createElement('span');
+        const masked = maskApiKeyLocal(profile.apiKey);
+        keyEl.className = masked ? 'yk-sp-masked-key' : 'yk-sp-masked-key missing';
+        keyEl.textContent = masked || 'No key';
+        lineTop.appendChild(keyEl);
+      }
 
       const lineBottom = document.createElement('div');
       lineBottom.className = 'yk-sp-line-bottom';
 
       const modelBadge = document.createElement('span');
       modelBadge.className = 'yk-sp-model-badge';
-      modelBadge.textContent = profile.model || '—';
-      modelBadge.title = profile.model || '';
+      const modelDisplay = getDisplayModelLabelLocal(profile);
+      modelBadge.textContent = modelDisplay;
+      modelBadge.title =
+        profile.model && modelDisplay !== profile.model
+          ? `${modelDisplay} (${profile.model})`
+          : profile.model || '';
       lineBottom.appendChild(modelBadge);
 
       if (profile.reasoningLevel && profile.reasoningLevel !== 'default') {
@@ -4802,7 +5146,36 @@
     }
   }
 
-  function getCombinedSettingsModels(providerType) {
+  function getCombinedSettingsModelEntries(providerType, accountIndex = null) {
+    if (isGeminiWebProviderType(providerType)) {
+      const idx =
+        accountIndex !== null && accountIndex !== undefined
+          ? normalizeAccountIndexLocal(accountIndex)
+          : normalizeAccountIndexLocal(ui.spFormAccountIndex?.value);
+      const cacheKey = getFetchedModelsCacheKeyLocal('gemini_web', idx);
+      const cached = Array.isArray(fetchedModelsByProvider[cacheKey])
+        ? fetchedModelsByProvider[cacheKey]
+        : [];
+      const merged = [];
+      const seen = new Set();
+      const pushEntry = (raw) => {
+        const entry = normalizeModelEntryLocal(raw);
+        if (entry && !seen.has(entry.id)) {
+          seen.add(entry.id);
+          merged.push(entry);
+        }
+      };
+      if (cached.length > 0) {
+        for (const item of cached) {
+          pushEntry(item);
+        }
+      }
+      if (merged.length === 0) {
+        pushEntry(GEMINI_WEB_AUTO_MODEL_ENTRY);
+      }
+      return merged;
+    }
+
     const preset = getPreset(providerType);
     const presetModels = Array.isArray(preset.presetModels) ? preset.presetModels : [];
     const fetched = Array.isArray(fetchedModelsByProvider[providerType])
@@ -4811,32 +5184,94 @@
     const merged = [];
     const seen = new Set();
     for (const m of [...presetModels, ...fetched]) {
-      const clean = typeof m === 'string' ? m.trim() : '';
-      if (clean && !seen.has(clean)) {
-        seen.add(clean);
-        merged.push(clean);
+      const entry = normalizeModelEntryLocal(m);
+      if (entry && !seen.has(entry.id)) {
+        seen.add(entry.id);
+        merged.push(entry);
       }
     }
     return merged;
   }
 
-  function getEffectiveSettingsFormModelId() {
+  function getEffectiveSettingsFormModelSelection() {
     const customTyped = ui.spFormCustomModelInput ? ui.spFormCustomModelInput.value.trim() : '';
     const dropdownVal = ui.spFormModelSelect ? ui.spFormModelSelect.value.trim() : '';
-    return customTyped || dropdownVal;
+    const providerType = ui.spFormProviderType ? ui.spFormProviderType.value : 'gemini';
+    const allEntries = getCombinedSettingsModelEntries(providerType);
+    const isGeminiWeb = isGeminiWebProviderType(providerType);
+
+    if (customTyped) {
+      const exactMatch = allEntries.find((e) => e.id === customTyped);
+      if (exactMatch) {
+        return { id: exactMatch.id, name: exactMatch.name, label: exactMatch.label };
+      }
+      if (isGeminiWeb) {
+        if (GEMINI_WEB_HEX_MODEL_RE.test(customTyped) || customTyped.toLowerCase() === 'auto') {
+          const name =
+            customTyped.toLowerCase() === 'auto'
+              ? GEMINI_WEB_AUTO_MODEL_ENTRY.name
+              : settingsFormModelLabel && editingProfileId
+                ? settingsFormModelLabel
+                : customTyped;
+          const label =
+            customTyped.toLowerCase() === 'auto'
+              ? GEMINI_WEB_AUTO_MODEL_ENTRY.label
+              : name;
+          return { id: customTyped, name, label };
+        }
+        if (dropdownVal) {
+          const ddEntry = allEntries.find((e) => e.id === dropdownVal);
+          return {
+            id: dropdownVal,
+            name: ddEntry ? ddEntry.name : dropdownVal,
+            label: ddEntry ? ddEntry.label : dropdownVal,
+          };
+        }
+      }
+      return { id: customTyped, name: customTyped, label: customTyped };
+    }
+
+    if (dropdownVal) {
+      const ddEntry = allEntries.find((e) => e.id === dropdownVal);
+      return {
+        id: dropdownVal,
+        name: ddEntry ? ddEntry.name : dropdownVal,
+        label: ddEntry ? ddEntry.label : dropdownVal,
+      };
+    }
+
+    return { id: '', name: '', label: '' };
+  }
+
+  function getEffectiveSettingsFormModelId() {
+    return getEffectiveSettingsFormModelSelection().id;
   }
 
   function updateSettingsSelectedModelPreview() {
     if (!ui.spFormSelectedModelPreview) return;
-    const modelId = getEffectiveSettingsFormModelId();
-    ui.spFormSelectedModelPreview.textContent = modelId ? `Using: ${modelId}` : '';
+    const { id, name, label } = getEffectiveSettingsFormModelSelection();
+    const display = name || label || id;
+    ui.spFormSelectedModelPreview.textContent = display ? `Using: ${display}` : '';
+    ui.spFormSelectedModelPreview.title =
+      id && (label || display) !== id ? `${label || display} (${id})` : display;
   }
 
-  function renderSettingsFormModelOptions(providerType, { filter = '', preferredValue = '' } = {}) {
+  function renderSettingsFormModelOptions(
+    providerType,
+    { filter = '', preferredValue = '', accountIndex = null } = {}
+  ) {
     if (!ui.spFormModelSelect) return;
-    const allModels = getCombinedSettingsModels(providerType);
+    const allEntries = getCombinedSettingsModelEntries(providerType, accountIndex);
     const query = String(filter || '').trim().toLowerCase();
-    const filtered = query ? allModels.filter((id) => id.toLowerCase().includes(query)) : allModels;
+    const filtered = query
+      ? allEntries.filter(
+          (entry) =>
+            entry.id.toLowerCase().includes(query) ||
+            entry.name.toLowerCase().includes(query) ||
+            entry.subtitle.toLowerCase().includes(query) ||
+            entry.label.toLowerCase().includes(query)
+        )
+      : allEntries;
 
     const previous = preferredValue || ui.spFormModelSelect.value;
     ui.spFormModelSelect.textContent = '';
@@ -4844,21 +5279,22 @@
     if (filtered.length === 0) {
       const opt = document.createElement('option');
       opt.value = '';
-      opt.textContent = allModels.length === 0 ? '— Enter custom model ID below —' : '— No matching models —';
+      opt.textContent =
+        allEntries.length === 0 ? '— Enter custom model ID below —' : '— No matching models —';
       ui.spFormModelSelect.appendChild(opt);
     } else {
-      for (const modelId of filtered) {
+      for (const entry of filtered) {
         const opt = document.createElement('option');
-        opt.value = modelId;
-        opt.textContent = modelId;
+        opt.value = entry.id;
+        opt.textContent = entry.label;
         ui.spFormModelSelect.appendChild(opt);
       }
     }
 
-    if (previous && filtered.includes(previous)) {
+    if (previous && filtered.some((e) => e.id === previous)) {
       ui.spFormModelSelect.value = previous;
     } else if (filtered.length > 0) {
-      ui.spFormModelSelect.value = filtered[0];
+      ui.spFormModelSelect.value = filtered[0].id;
     }
 
     updateSettingsSelectedModelPreview();
@@ -4882,11 +5318,20 @@
   function updateSettingsReasoningAvailability(providerType) {
     if (!ui.spFormReasoningLevel) return;
     const preset = getPreset(providerType);
-    const supported = Boolean(preset.supportsReasoning);
+    const isGeminiWeb = isGeminiWebProviderType(providerType);
+    const supported = Boolean(preset.supportsReasoning) && !isGeminiWeb;
+    const defaultOpt = ui.spFormReasoningLevel.querySelector('option[value="default"]');
+    if (defaultOpt) {
+      defaultOpt.textContent = isGeminiWeb
+        ? 'Через выбор модели (Fast / Thinking / Pro)'
+        : 'Default (off)';
+    }
     ui.spFormReasoningLevel.disabled = !supported;
     if (!supported) {
       ui.spFormReasoningLevel.value = 'default';
-      ui.spFormReasoningLevel.title = `${preset.name || providerType} does not use reasoning effort parameters.`;
+      ui.spFormReasoningLevel.title = isGeminiWeb
+        ? 'На Gemini Web уровень рассуждения выбирается моделью (Fast / Thinking / Pro).'
+        : `${preset.name || providerType} does not use reasoning effort parameters.`;
     } else {
       ui.spFormReasoningLevel.title = 'Optional reasoning/thinking effort level.';
     }
@@ -4914,13 +5359,327 @@
     }
   }
 
+  function renderSettingsSessionTestStatus(message = '', tone = '', includeOpenLink = false) {
+    const el = ui.spGeminiSessionStatus;
+    if (!el) return;
+    el.textContent = '';
+    el.classList.remove('yk-sp-hidden', 'error', 'success');
+    if (!message) {
+      el.classList.add('yk-sp-hidden');
+      return;
+    }
+    el.appendChild(document.createTextNode(String(message)));
+    if (includeOpenLink) {
+      const link = document.createElement('a');
+      link.href = 'https://gemini.google.com/app';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.className = 'yk-sp-session-status-link';
+      link.textContent = 'Open Gemini ↗';
+      el.appendChild(link);
+    }
+    if (tone === 'error' || tone === 'success') {
+      el.classList.add(tone);
+    }
+  }
+
+  function updateSettingsProviderFormMode(providerType) {
+    const isGeminiWeb = isGeminiWebProviderType(providerType);
+    if (ui.spFormApiKeySection) {
+      ui.spFormApiKeySection.classList.toggle('yk-sp-hidden', isGeminiWeb);
+    }
+    if (ui.spFormBaseUrlSection) {
+      ui.spFormBaseUrlSection.classList.toggle('yk-sp-hidden', isGeminiWeb);
+    }
+    if (ui.spFormBrowserSessionSection) {
+      ui.spFormBrowserSessionSection.classList.toggle('yk-sp-hidden', !isGeminiWeb);
+    }
+    if (ui.spFormReasoningField) {
+      ui.spFormReasoningField.classList.toggle('yk-sp-hidden', isGeminiWeb);
+    }
+    if (ui.spFormReasoningVisionRow) {
+      ui.spFormReasoningVisionRow.style.gridTemplateColumns = isGeminiWeb ? '1fr' : '';
+    }
+    if (ui.spFormPricingRow) {
+      ui.spFormPricingRow.classList.toggle('yk-sp-hidden', isGeminiWeb);
+    }
+    if (ui.spFormGeminiWebReasoningHint) {
+      ui.spFormGeminiWebReasoningHint.classList.toggle('yk-sp-hidden', !isGeminiWeb);
+    }
+    if (ui.spFormFetchModelsBtn) {
+      ui.spFormFetchModelsBtn.classList.remove('yk-sp-hidden');
+      ui.spFormFetchModelsBtn.title = isGeminiWeb
+        ? 'Загрузить доступные модели из вашего аккаунта gemini.google.com'
+        : 'Fetch available models from this provider API';
+    }
+    if (!isGeminiWeb) {
+      renderSettingsSessionTestStatus('');
+      setSettingsHint(ui.spGeminiAccountScanStatus, '');
+    }
+  }
+
+  function isDefaultOrAutoSettingsGeminiName(nameVal) {
+    const trimmed = String(nameVal || '').trim();
+    if (!trimmed) return true;
+    const preset = getPreset('gemini_web');
+    const presetName = preset && preset.name ? preset.name : 'Gemini Web (Browser Session)';
+    if (
+      trimmed === presetName ||
+      trimmed === 'Gemini Web (Browser Session)' ||
+      trimmed === 'Gemini Web'
+    ) {
+      return true;
+    }
+    if (settingsLastAutoSuggestedGeminiName && trimmed === settingsLastAutoSuggestedGeminiName) {
+      return true;
+    }
+    return /^Gemini Web \([^)]+\)$/.test(trimmed);
+  }
+
+  function maybeAutoSuggestSettingsGeminiName(email) {
+    const cleanEmail = typeof email === 'string' ? email.trim() : '';
+    if (!cleanEmail || !cleanEmail.includes('@') || !ui.spFormProviderName) return;
+    if (isDefaultOrAutoSettingsGeminiName(ui.spFormProviderName.value)) {
+      const suggested = `Gemini Web (${cleanEmail})`;
+      ui.spFormProviderName.value = suggested;
+      settingsLastAutoSuggestedGeminiName = suggested;
+    }
+  }
+
+  function applySettingsAccountOptionTierStyle(opt, rawTier) {
+    const tierMeta = getTierBadgeMetaLocal(rawTier);
+    if (!tierMeta) return;
+    if (tierMeta.className === 'tier-ultra') {
+      opt.style.fontWeight = '700';
+      opt.style.color = '#6d28d9';
+    } else if (tierMeta.className === 'tier-pro') {
+      opt.style.fontWeight = '700';
+      opt.style.color = '#b45309';
+    } else if (tierMeta.className === 'tier-plus') {
+      opt.style.fontWeight = '600';
+      opt.style.color = '#1d4ed8';
+    } else {
+      opt.style.color = '#64748b';
+    }
+  }
+
+  function renderSettingsGeminiAccountDropdown(selectedIndex) {
+    const select = ui.spFormAccountSelect;
+    if (!select) return;
+    const idx = normalizeAccountIndexLocal(selectedIndex);
+    select.textContent = '';
+
+    if (settingsScannedGeminiAccounts.length === 0) {
+      const opt = document.createElement('option');
+      if (settingsFormAccountEmail) {
+        const tierMeta = getTierBadgeMetaLocal(settingsFormAccountTier);
+        const tierTag = tierMeta ? ` [${tierMeta.upper}]` : '';
+        opt.value = String(idx);
+        opt.textContent = `/u/${idx} — ${settingsFormAccountEmail}${tierTag}`;
+        applySettingsAccountOptionTierStyle(opt, settingsFormAccountTier);
+      } else {
+        opt.value = '';
+        opt.textContent = '— Нажмите «Найти аккаунты» —';
+      }
+      select.appendChild(opt);
+      return;
+    }
+
+    let matched = false;
+    for (const acc of settingsScannedGeminiAccounts) {
+      const opt = document.createElement('option');
+      opt.value = String(acc.accountIndex);
+      const tierMeta = getTierBadgeMetaLocal(acc.planTier);
+      const tierTag = tierMeta ? ` [${tierMeta.upper}]` : '';
+      opt.textContent = `/u/${acc.accountIndex} — ${acc.email}${tierTag}`;
+      applySettingsAccountOptionTierStyle(opt, acc.planTier);
+      select.appendChild(opt);
+      if (acc.accountIndex === idx) {
+        matched = true;
+      }
+    }
+
+    if (matched) {
+      select.value = String(idx);
+    } else {
+      const customOpt = document.createElement('option');
+      customOpt.value = '';
+      customOpt.textContent = `— Вручную (/u/${idx}) —`;
+      select.insertBefore(customOpt, select.firstChild);
+      select.value = '';
+    }
+  }
+
+  async function cacheSettingsGeminiWebModelsForAccount(accountIndex, models) {
+    if (!Array.isArray(models) || models.length === 0) return;
+    const cacheKey = getFetchedModelsCacheKeyLocal('gemini_web', accountIndex);
+    const normalized = [];
+    const seen = new Set();
+    for (const item of models) {
+      const entry = normalizeModelEntryLocal(item);
+      if (entry && !seen.has(entry.id)) {
+        seen.add(entry.id);
+        normalized.push(entry);
+      }
+    }
+    if (normalized.length === 0) return;
+    fetchedModelsByProvider = {
+      ...fetchedModelsByProvider,
+      [cacheKey]: normalized,
+    };
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      await chrome.storage.local.set({ [fetchedModelsStorageKey]: fetchedModelsByProvider });
+    }
+  }
+
+  async function handleSettingsScanGeminiAccounts() {
+    if (settingsIsScanningGeminiAccounts) return;
+    settingsIsScanningGeminiAccounts = true;
+    settingsGeminiAccountsScannedInForm = true;
+
+    const btn = ui.spScanGeminiAccountsBtn;
+    const prevLabel = btn ? btn.textContent : 'Найти аккаунты';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Поиск…';
+    }
+    setSettingsHint(ui.spGeminiAccountScanStatus, 'Поиск аккаунтов...');
+
+    try {
+      const res = await sendRuntimeMessage({ type: 'LIST_GEMINI_WEB_ACCOUNTS' });
+      if (res && res.ok) {
+        settingsScannedGeminiAccounts = Array.isArray(res.accounts) ? res.accounts : [];
+        let anyCached = false;
+        const nextMap = { ...fetchedModelsByProvider };
+        for (const acc of settingsScannedGeminiAccounts) {
+          if (acc && Array.isArray(acc.models) && acc.models.length > 0) {
+            const cacheKey = getFetchedModelsCacheKeyLocal('gemini_web', acc.accountIndex);
+            const normalized = [];
+            const seen = new Set();
+            for (const item of acc.models) {
+              const entry = normalizeModelEntryLocal(item);
+              if (entry && !seen.has(entry.id)) {
+                seen.add(entry.id);
+                normalized.push(entry);
+              }
+            }
+            if (normalized.length > 0) {
+              nextMap[cacheKey] = normalized;
+              anyCached = true;
+            }
+          }
+        }
+        if (anyCached) {
+          fetchedModelsByProvider = nextMap;
+          if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            await chrome.storage.local.set({ [fetchedModelsStorageKey]: fetchedModelsByProvider });
+          }
+        }
+
+        const currentIdx = normalizeAccountIndexLocal(ui.spFormAccountIndex?.value);
+        let selected =
+          settingsScannedGeminiAccounts.find((a) => a.accountIndex === currentIdx) || null;
+        if (!selected && !editingProfileId && settingsScannedGeminiAccounts.length > 0) {
+          selected = settingsScannedGeminiAccounts[0];
+        }
+        if (selected) {
+          if (ui.spFormAccountIndex) {
+            ui.spFormAccountIndex.value = String(selected.accountIndex);
+          }
+          const email =
+            typeof selected.email === 'string' && selected.email.includes('@')
+              ? selected.email.trim()
+              : '';
+          if (email) {
+            settingsFormAccountEmail = email;
+            maybeAutoSuggestSettingsGeminiName(email);
+          }
+          if (typeof selected.planTier === 'string' && selected.planTier.trim()) {
+            settingsFormAccountTier = selected.planTier.trim();
+          }
+        }
+        const activeIdx = normalizeAccountIndexLocal(ui.spFormAccountIndex?.value);
+        renderSettingsGeminiAccountDropdown(activeIdx);
+        if (ui.spFormProviderType && isGeminiWebProviderType(ui.spFormProviderType.value)) {
+          const currentChoice =
+            (ui.spFormCustomModelInput ? ui.spFormCustomModelInput.value.trim() : '') ||
+            (ui.spFormModelSelect ? ui.spFormModelSelect.value : '');
+          renderSettingsFormModelOptions('gemini_web', {
+            filter: '',
+            preferredValue: currentChoice,
+            accountIndex: activeIdx,
+          });
+          if (
+            currentChoice &&
+            ui.spFormCustomModelInput &&
+            (getCombinedSettingsModelEntries('gemini_web', activeIdx).some(
+              (e) => e.id === currentChoice
+            ) ||
+              currentChoice.toLowerCase() === 'auto')
+          ) {
+            ui.spFormCustomModelInput.value = '';
+            updateSettingsSelectedModelPreview();
+          }
+        }
+        if (settingsScannedGeminiAccounts.length > 0) {
+          setSettingsHint(
+            ui.spGeminiAccountScanStatus,
+            `Найдено аккаунтов: ${settingsScannedGeminiAccounts.length}`,
+            'success'
+          );
+        } else {
+          setSettingsHint(
+            ui.spGeminiAccountScanStatus,
+            'Аккаунты не найдены. Войдите в gemini.google.com.',
+            'error'
+          );
+        }
+      } else {
+        settingsScannedGeminiAccounts = [];
+        renderSettingsGeminiAccountDropdown(normalizeAccountIndexLocal(ui.spFormAccountIndex?.value));
+        setSettingsHint(
+          ui.spGeminiAccountScanStatus,
+          res?.error || 'Не удалось найти аккаунты Google.',
+          'error'
+        );
+      }
+    } catch (err) {
+      settingsScannedGeminiAccounts = [];
+      renderSettingsGeminiAccountDropdown(normalizeAccountIndexLocal(ui.spFormAccountIndex?.value));
+      setSettingsHint(
+        ui.spGeminiAccountScanStatus,
+        err?.message || 'Ошибка поиска аккаунтов Google.',
+        'error'
+      );
+    } finally {
+      settingsIsScanningGeminiAccounts = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+      }
+    }
+  }
+
   function applySettingsPresetToForm(providerType, { keepApiKey = true } = {}) {
     const preset = getPreset(providerType);
+    const isGeminiWeb = isGeminiWebProviderType(providerType);
     if (ui.spFormProviderName) ui.spFormProviderName.value = preset.name || providerType;
     if (ui.spFormBaseUrl) ui.spFormBaseUrl.value = preset.baseUrl || '';
-    if (ui.spFormSupportsVision) ui.spFormSupportsVision.checked = Boolean(preset.supportsVisionDefault);
+    if (ui.spFormSupportsVision) {
+      ui.spFormSupportsVision.checked = isGeminiWeb ? true : Boolean(preset.supportsVisionDefault);
+    }
     if (ui.spFormCustomModelInput) ui.spFormCustomModelInput.value = '';
     if (!keepApiKey && ui.spFormApiKey) ui.spFormApiKey.value = '';
+    if (isGeminiWeb) {
+      settingsFormAccountEmail = '';
+      settingsFormAccountTier = '';
+      settingsFormModelLabel = '';
+      settingsLastAutoSuggestedGeminiName = '';
+      if (ui.spFormAccountIndex) ui.spFormAccountIndex.value = '0';
+      if (ui.spFormAutoDeleteChat) ui.spFormAutoDeleteChat.checked = true;
+      renderSettingsGeminiAccountDropdown(0);
+    }
+    updateSettingsProviderFormMode(providerType);
     settingsFormBaseUrlExpanded = true;
     updateSettingsBaseUrlVisibility(providerType);
     updateSettingsReasoningAvailability(providerType);
@@ -4931,6 +5690,10 @@
     renderSettingsFormModelOptions(providerType, { preferredValue: preset.defaultModel || '' });
     setSettingsHint(ui.spFormFetchStatus, '');
     setSettingsHint(ui.spFormErrorHint, '');
+    renderSettingsSessionTestStatus('');
+    if (isGeminiWeb && !settingsGeminiAccountsScannedInForm) {
+      void handleSettingsScanGeminiAccounts();
+    }
   }
 
   async function openSettingsProviderForm(profile = null) {
@@ -4938,6 +5701,13 @@
     populateSettingsProviderTypeDropdown();
 
     editingProfileId = profile ? profile.id : null;
+    settingsGeminiAccountsScannedInForm = false;
+    settingsScannedGeminiAccounts = [];
+    settingsFormAccountEmail = '';
+    settingsFormAccountTier = '';
+    settingsFormModelLabel = '';
+    settingsLastAutoSuggestedGeminiName = '';
+    setSettingsHint(ui.spGeminiAccountScanStatus, '');
     if (ui.spProviderFormTitle) {
       ui.spProviderFormTitle.textContent = profile ? `Edit ${profile.name}` : 'Add Provider';
     }
@@ -4954,6 +5724,7 @@
           ? 'custom'
           : (getOrderedProviderKeys()[0] || 'gemini');
       const preset = getPreset(providerType);
+      const isGeminiWeb = isGeminiWebProviderType(providerType);
 
       if (ui.spFormProviderType) ui.spFormProviderType.value = providerType;
       if (ui.spFormProviderName) ui.spFormProviderName.value = profile.name || preset.name || '';
@@ -4962,7 +5733,23 @@
       if (ui.spFormSupportsVision) ui.spFormSupportsVision.checked = profile.supportsVision !== false;
       if (ui.spFormInputPrice) ui.spFormInputPrice.value = formatPriceInputLocal(profile.pricing?.input ?? 0);
       if (ui.spFormOutputPrice) ui.spFormOutputPrice.value = formatPriceInputLocal(profile.pricing?.output ?? 0);
+      if (ui.spFormAccountIndex) {
+        ui.spFormAccountIndex.value = String(normalizeAccountIndexLocal(profile.accountIndex));
+      }
+      if (ui.spFormAutoDeleteChat) {
+        ui.spFormAutoDeleteChat.checked = profile.autoDeleteChat !== false;
+      }
+      if (isGeminiWeb) {
+        settingsFormAccountEmail =
+          typeof profile.accountEmail === 'string' ? profile.accountEmail.trim() : '';
+        settingsFormAccountTier =
+          typeof profile.accountTier === 'string' ? profile.accountTier.trim() : '';
+        settingsFormModelLabel =
+          typeof profile.modelLabel === 'string' ? profile.modelLabel.trim() : '';
+        renderSettingsGeminiAccountDropdown(normalizeAccountIndexLocal(profile.accountIndex));
+      }
 
+      updateSettingsProviderFormMode(providerType);
       settingsFormBaseUrlExpanded = true;
       updateSettingsBaseUrlVisibility(providerType);
       updateSettingsReasoningAvailability(providerType);
@@ -4971,16 +5758,39 @@
         ui.spFormReasoningLevel.value = profile.reasoningLevel || 'default';
       }
 
-      const availableModels = getCombinedSettingsModels(providerType);
-      if (profile.model && availableModels.includes(profile.model)) {
+      const availableEntries = getCombinedSettingsModelEntries(providerType, profile.accountIndex);
+      if (profile.model && availableEntries.some((e) => e.id === profile.model)) {
         if (ui.spFormCustomModelInput) ui.spFormCustomModelInput.value = '';
-        renderSettingsFormModelOptions(providerType, { preferredValue: profile.model });
+        renderSettingsFormModelOptions(providerType, {
+          preferredValue: profile.model,
+          accountIndex: profile.accountIndex,
+        });
+      } else if (
+        isGeminiWeb &&
+        (!profile.model || profile.model.toLowerCase() === 'auto') &&
+        availableEntries.length > 0
+      ) {
+        if (ui.spFormCustomModelInput) ui.spFormCustomModelInput.value = '';
+        renderSettingsFormModelOptions(providerType, {
+          preferredValue: availableEntries[0].id,
+          accountIndex: profile.accountIndex,
+        });
       } else {
         if (ui.spFormCustomModelInput) ui.spFormCustomModelInput.value = profile.model || '';
-        renderSettingsFormModelOptions(providerType, { preferredValue: preset.defaultModel || '' });
+        renderSettingsFormModelOptions(providerType, {
+          preferredValue: preset.defaultModel || '',
+          accountIndex: profile.accountIndex,
+        });
       }
       setSettingsHint(ui.spFormFetchStatus, '');
       setSettingsHint(ui.spFormErrorHint, '');
+      renderSettingsSessionTestStatus('');
+      if (isGeminiWeb) {
+        void handleSettingsScanGeminiAccounts();
+        if (ui.spFormAccountSelect) {
+          ui.spFormAccountSelect.focus();
+        }
+      }
     } else {
       const defaultType = Object.prototype.hasOwnProperty.call(providerPresets, 'gemini')
         ? 'gemini'
@@ -4994,24 +5804,165 @@
     if (ui.spProvidersListView) ui.spProvidersListView.classList.add('yk-sp-hidden');
     if (ui.spAddProviderBtn) ui.spAddProviderBtn.disabled = true;
     if (ui.spProviderForm) ui.spProviderForm.classList.remove('yk-sp-hidden');
-    if (ui.spFormApiKey) ui.spFormApiKey.focus();
+    if (ui.spFormProviderType && !isGeminiWebProviderType(ui.spFormProviderType.value) && ui.spFormApiKey) {
+      ui.spFormApiKey.focus();
+    }
   }
 
   function closeSettingsProviderForm() {
     editingProfileId = null;
+    settingsGeminiAccountsScannedInForm = false;
+    settingsFormAccountEmail = '';
+    settingsFormAccountTier = '';
+    settingsFormModelLabel = '';
+    settingsLastAutoSuggestedGeminiName = '';
     if (ui.spProviderForm) ui.spProviderForm.classList.add('yk-sp-hidden');
     if (ui.spProvidersListView) ui.spProvidersListView.classList.remove('yk-sp-hidden');
     if (ui.spAddProviderBtn) ui.spAddProviderBtn.disabled = false;
     setSettingsHint(ui.spFormFetchStatus, '');
     setSettingsHint(ui.spFormErrorHint, '');
+    setSettingsHint(ui.spGeminiAccountScanStatus, '');
+    renderSettingsSessionTestStatus('');
+  }
+
+  async function handleSettingsCheckGeminiSession() {
+    const btn = ui.spCheckGeminiSessionBtn;
+    const accountIndex = normalizeAccountIndexLocal(ui.spFormAccountIndex?.value);
+    if (ui.spFormAccountIndex) {
+      ui.spFormAccountIndex.value = String(accountIndex);
+    }
+    const prevLabel = btn ? btn.textContent : 'Check Google Session';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Checking…';
+    }
+    renderSettingsSessionTestStatus(`Проверка сессии (/u/${accountIndex})…`);
+    try {
+      const res = await sendRuntimeMessage({
+        type: 'TEST_GEMINI_WEB_SESSION',
+        accountIndex,
+      });
+      if (res && res.ok) {
+        const checkedIdx = normalizeAccountIndexLocal(res.accountIndex);
+        const detectedEmail = typeof res.email === 'string' ? res.email.trim() : '';
+        const planTier =
+          typeof res.planTier === 'string' && res.planTier.trim() ? res.planTier.trim() : 'Unknown';
+        const models = Array.isArray(res.models) ? res.models : [];
+        const modelsCount = Number.isFinite(Number(res.modelsCount))
+          ? Number(res.modelsCount)
+          : models.filter((m) => m && m.id && m.id !== 'auto').length;
+
+        settingsFormAccountTier = planTier;
+        if (detectedEmail) {
+          settingsFormAccountEmail = detectedEmail;
+          maybeAutoSuggestSettingsGeminiName(detectedEmail);
+        }
+        const existingAcc = settingsScannedGeminiAccounts.find(
+          (a) => a.accountIndex === checkedIdx
+        );
+        if (existingAcc) {
+          existingAcc.planTier = planTier;
+          existingAcc.modelsCount = modelsCount;
+          if (detectedEmail) existingAcc.email = detectedEmail;
+        }
+        renderSettingsGeminiAccountDropdown(checkedIdx);
+
+        if (models.length > 0) {
+          await cacheSettingsGeminiWebModelsForAccount(checkedIdx, models);
+          const currentChoice =
+            (ui.spFormCustomModelInput ? ui.spFormCustomModelInput.value.trim() : '') ||
+            (ui.spFormModelSelect ? ui.spFormModelSelect.value : '');
+          renderSettingsFormModelOptions('gemini_web', {
+            filter: '',
+            preferredValue: currentChoice,
+            accountIndex: checkedIdx,
+          });
+          if (
+            currentChoice &&
+            ui.spFormCustomModelInput &&
+            (getCombinedSettingsModelEntries('gemini_web', checkedIdx).some(
+              (e) => e.id === currentChoice
+            ) ||
+              currentChoice.toLowerCase() === 'auto')
+          ) {
+            ui.spFormCustomModelInput.value = '';
+            updateSettingsSelectedModelPreview();
+          }
+        } else {
+          void handleSettingsFetchModels();
+        }
+
+        const tierUpper = planTier.toUpperCase();
+        if (detectedEmail) {
+          renderSettingsSessionTestStatus(
+            `✓ Активна: ${detectedEmail} (/u/${checkedIdx}) • Подписка: ${tierUpper} • Моделей: ${modelsCount}`,
+            'success'
+          );
+        } else {
+          renderSettingsSessionTestStatus(
+            `✓ Сессия активна (/u/${checkedIdx}) • Подписка: ${tierUpper} • Моделей: ${modelsCount}`,
+            'success'
+          );
+        }
+      } else {
+        renderSettingsSessionTestStatus(
+          `${res?.error || `Нет активной сессии gemini.google.com (/u/${accountIndex}).`} `,
+          'error',
+          true
+        );
+      }
+    } catch (err) {
+      renderSettingsSessionTestStatus(`${err?.message || 'Ошибка проверки сессии.'} `, 'error', true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+      }
+    }
+  }
+
+  async function handleSettingsQuickConnectGeminiWeb() {
+    const btn = ui.spQuickConnectGeminiWebBtn;
+    if (btn) btn.disabled = true;
+    try {
+      await ensureProviderPresetsLoaded();
+      const preset = getPreset('gemini_web');
+      const res = await sendRuntimeMessage({
+        type: 'UPSERT_PROFILE',
+        profile: {
+          name: preset.name && preset.name !== 'Custom' ? preset.name : 'Gemini Web (Browser Session)',
+          providerType: 'gemini_web',
+          baseUrl: preset.baseUrl || 'https://gemini.google.com',
+          apiKey: '',
+          model: preset.defaultModel || 'auto',
+          reasoningLevel: 'default',
+          supportsVision: true,
+          accountIndex: 0,
+          autoDeleteChat: true,
+          enabled: true,
+          pricing: { input: 0, output: 0 },
+        },
+      });
+      if (res && res.ok) {
+        showSettingsStatus('Browser Gemini connected!');
+      } else {
+        showSettingsStatus(res?.error || 'Failed to connect Browser Gemini', 'error');
+      }
+    } catch (err) {
+      showSettingsStatus(err?.message || 'Failed to connect Browser Gemini', 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   async function handleSettingsFetchModels() {
     const providerType = ui.spFormProviderType ? ui.spFormProviderType.value : 'gemini';
+    const isGeminiWeb = isGeminiWebProviderType(providerType);
     const apiKey = ui.spFormApiKey ? ui.spFormApiKey.value.trim() : '';
     const baseUrl = ui.spFormBaseUrl ? ui.spFormBaseUrl.value.trim() : '';
+    const accountIndex = normalizeAccountIndexLocal(ui.spFormAccountIndex?.value);
 
-    if (!apiKey) {
+    if (!isGeminiWeb && !apiKey) {
       setSettingsHint(ui.spFormFetchStatus, 'Enter an API key first.', 'error');
       return;
     }
@@ -5022,14 +5973,16 @@
       btn.disabled = true;
       btn.textContent = 'Fetching…';
     }
-    setSettingsHint(ui.spFormFetchStatus, 'Fetching models…');
+    setSettingsHint(
+      ui.spFormFetchStatus,
+      isGeminiWeb ? `Загрузка моделей (/u/${accountIndex})…` : 'Fetching models…'
+    );
 
     try {
       const res = await sendRuntimeMessage({
         type: 'FETCH_PROVIDER_MODELS',
         providerType,
-        apiKey,
-        baseUrl,
+        ...(isGeminiWeb ? { accountIndex } : { apiKey, baseUrl }),
       });
 
       if (!res || !res.ok) {
@@ -5038,6 +5991,69 @@
       }
 
       const models = Array.isArray(res.models) ? res.models : [];
+      if (isGeminiWeb) {
+        const resolvedIdx = normalizeAccountIndexLocal(res.accountIndex ?? accountIndex);
+        const planTier =
+          typeof res.planTier === 'string' && res.planTier.trim() ? res.planTier.trim() : 'Unknown';
+        const detectedEmail = typeof res.email === 'string' ? res.email.trim() : '';
+        const matchedCount =
+          res.debugInfo && Number.isFinite(Number(res.debugInfo.matchedCount))
+            ? Number(res.debugInfo.matchedCount)
+            : models.filter((m) => m && m.id && m.id !== 'auto').length;
+
+        settingsFormAccountTier = planTier;
+        if (detectedEmail) {
+          settingsFormAccountEmail = detectedEmail;
+          maybeAutoSuggestSettingsGeminiName(detectedEmail);
+        }
+        const existingAcc = settingsScannedGeminiAccounts.find(
+          (a) => a.accountIndex === resolvedIdx
+        );
+        if (existingAcc) {
+          existingAcc.planTier = planTier;
+          existingAcc.modelsCount = matchedCount;
+          if (detectedEmail) existingAcc.email = detectedEmail;
+        }
+        renderSettingsGeminiAccountDropdown(resolvedIdx);
+
+        await cacheSettingsGeminiWebModelsForAccount(resolvedIdx, models);
+
+        const currentChoice =
+          (ui.spFormCustomModelInput ? ui.spFormCustomModelInput.value.trim() : '') ||
+          (ui.spFormModelSelect ? ui.spFormModelSelect.value : '');
+        renderSettingsFormModelOptions('gemini_web', {
+          filter: '',
+          preferredValue: currentChoice,
+          accountIndex: resolvedIdx,
+        });
+        if (
+          currentChoice &&
+          ui.spFormCustomModelInput &&
+          (getCombinedSettingsModelEntries('gemini_web', resolvedIdx).some(
+            (e) => e.id === currentChoice
+          ) ||
+            currentChoice.toLowerCase() === 'auto')
+        ) {
+          ui.spFormCustomModelInput.value = '';
+          updateSettingsSelectedModelPreview();
+        }
+
+        if (matchedCount > 0) {
+          setSettingsHint(
+            ui.spFormFetchStatus,
+            `Загружено моделей: ${matchedCount} (${planTier.toUpperCase()})`,
+            'success'
+          );
+        } else {
+          setSettingsHint(
+            ui.spFormFetchStatus,
+            `Найдена только Auto — живые модели не обнаружены (${planTier.toUpperCase()})`,
+            'error'
+          );
+        }
+        return;
+      }
+
       fetchedModelsByProvider = {
         ...fetchedModelsByProvider,
         [providerType]: models,
@@ -5065,25 +6081,54 @@
     event.preventDefault();
 
     const providerType = ui.spFormProviderType ? ui.spFormProviderType.value : 'gemini';
+    const isGeminiWeb = isGeminiWebProviderType(providerType);
     const preset = getPreset(providerType);
     const name = (ui.spFormProviderName ? ui.spFormProviderName.value.trim() : '') || preset.name || providerType;
-    const apiKey = ui.spFormApiKey ? ui.spFormApiKey.value.trim() : '';
-    const baseUrl = (ui.spFormBaseUrl ? ui.spFormBaseUrl.value.trim() : '') || preset.baseUrl || '';
-    const model = getEffectiveSettingsFormModelId();
+    const apiKey = isGeminiWeb ? '' : (ui.spFormApiKey ? ui.spFormApiKey.value.trim() : '');
+    const baseUrl = isGeminiWeb
+      ? (preset.baseUrl || 'https://gemini.google.com')
+      : ((ui.spFormBaseUrl ? ui.spFormBaseUrl.value.trim() : '') || preset.baseUrl || '');
+    const modelSelection = getEffectiveSettingsFormModelSelection();
+    const model = modelSelection.id || (isGeminiWeb ? (preset.defaultModel || 'auto') : '');
+    const modelLabel = isGeminiWeb
+      ? model === 'auto'
+        ? 'Auto'
+        : modelSelection.name && modelSelection.name !== model
+          ? modelSelection.name
+          : modelSelection.label && modelSelection.label !== model
+            ? modelSelection.label
+            : settingsFormModelLabel && editingProfileId
+              ? settingsFormModelLabel
+              : ''
+      : '';
     const supportsVision = ui.spFormSupportsVision ? ui.spFormSupportsVision.checked : true;
     const reasoningLevel =
-      preset.supportsReasoning && ui.spFormReasoningLevel ? ui.spFormReasoningLevel.value : 'default';
+      !isGeminiWeb && preset.supportsReasoning && ui.spFormReasoningLevel
+        ? ui.spFormReasoningLevel.value
+        : 'default';
+    const accountIndex = normalizeAccountIndexLocal(ui.spFormAccountIndex?.value);
+    const autoDeleteChat = ui.spFormAutoDeleteChat ? ui.spFormAutoDeleteChat.checked : true;
+    const matchedScannedAcc = isGeminiWeb
+      ? settingsScannedGeminiAccounts.find((a) => a.accountIndex === accountIndex)
+      : null;
+    const rawAccountTier =
+      settingsFormAccountTier ||
+      (matchedScannedAcc && typeof matchedScannedAcc.planTier === 'string'
+        ? matchedScannedAcc.planTier.trim()
+        : '');
+    const accountTier =
+      rawAccountTier && rawAccountTier.toLowerCase() !== 'unknown' ? rawAccountTier : '';
 
-    const inputRaw = (ui.spFormInputPrice ? ui.spFormInputPrice.value.trim() : '') || '0';
-    const outputRaw = (ui.spFormOutputPrice ? ui.spFormOutputPrice.value.trim() : '') || '0';
-    const inputRate = parseDecimalInput(inputRaw);
-    const outputRate = parseDecimalInput(outputRaw);
+    const inputRaw = isGeminiWeb ? '0' : ((ui.spFormInputPrice ? ui.spFormInputPrice.value.trim() : '') || '0');
+    const outputRaw = isGeminiWeb ? '0' : ((ui.spFormOutputPrice ? ui.spFormOutputPrice.value.trim() : '') || '0');
+    const inputRate = isGeminiWeb ? 0 : parseDecimalInput(inputRaw);
+    const outputRate = isGeminiWeb ? 0 : parseDecimalInput(outputRaw);
 
-    if (!apiKey) {
+    if (!isGeminiWeb && !apiKey) {
       setSettingsHint(ui.spFormErrorHint, 'Enter an API key.', 'error');
       return;
     }
-    if (requiresEditableBaseUrl(providerType) && (!baseUrl || !/^https?:\/\//i.test(baseUrl))) {
+    if (!isGeminiWeb && requiresEditableBaseUrl(providerType) && (!baseUrl || !/^https?:\/\//i.test(baseUrl))) {
       setSettingsHint(ui.spFormErrorHint, 'Enter a valid http(s) Base URL for custom provider.', 'error');
       return;
     }
@@ -5110,6 +6155,15 @@
         reasoningLevel,
         supportsVision,
         pricing: { input: inputRate, output: outputRate },
+        ...(isGeminiWeb
+          ? {
+              accountIndex,
+              accountEmail: settingsFormAccountEmail,
+              accountTier,
+              modelLabel,
+              autoDeleteChat,
+            }
+          : {}),
       };
       const res = await sendRuntimeMessage({
         type: 'UPSERT_PROFILE',
@@ -5825,7 +6879,22 @@
     const spProvidersListView = makeEl('div', '');
     const spProvidersList = makeEl('div', 'yk-sp-providers-list');
     spProvidersList.setAttribute('role', 'list');
-    const spProvidersEmptyState = makeEl('div', 'yk-sp-empty yk-sp-hidden', 'No providers configured yet. Click + Add Provider to get started.');
+    const spProvidersEmptyState = makeEl('div', 'yk-sp-empty yk-sp-hidden');
+    spProvidersEmptyState.appendChild(
+      makeEl(
+        'p',
+        'yk-sp-empty-text',
+        'No providers configured yet. Click + Add Provider or connect your browser Gemini session in one click.'
+      )
+    );
+    const spQuickConnectGeminiWebBtn = makeEl(
+      'button',
+      'yk-sp-quick-connect-btn',
+      '+ Connect Browser Gemini (Free, No Key)'
+    );
+    spQuickConnectGeminiWebBtn.type = 'button';
+    spQuickConnectGeminiWebBtn.addEventListener('click', handleSettingsQuickConnectGeminiWeb);
+    spProvidersEmptyState.appendChild(spQuickConnectGeminiWebBtn);
     spProvidersListView.appendChild(spProvidersList);
     spProvidersListView.appendChild(spProvidersEmptyState);
     provCard.appendChild(spProvidersListView);
@@ -5902,6 +6971,118 @@
     keyInputWrap.appendChild(spToggleFormKeyBtn);
     fKey.appendChild(keyInputWrap);
     spProviderForm.appendChild(fKey);
+
+    // Browser Session block (for gemini_web)
+    const spFormBrowserSessionSection = makeEl('div', 'yk-sp-browser-session-box yk-sp-hidden');
+    spFormBrowserSessionSection.appendChild(makeEl('div', 'yk-sp-browser-session-title', 'Browser Session'));
+
+    const fAccSelect = makeEl('div', 'yk-sp-field');
+    fAccSelect.appendChild(makeEl('label', '', 'Google Account'));
+    const accSelectWrap = makeEl('div', 'yk-sp-input-action');
+    const spFormAccountSelect = makeEl('select', '');
+    const defaultAccOpt = makeEl('option', '', '— Нажмите «Найти аккаунты» —');
+    defaultAccOpt.value = '';
+    spFormAccountSelect.appendChild(defaultAccOpt);
+    const spScanGeminiAccountsBtn = makeEl('button', 'yk-sp-secondary-btn', 'Найти аккаунты');
+    spScanGeminiAccountsBtn.type = 'button';
+    spScanGeminiAccountsBtn.title = 'Scan logged-in Google/Gmail accounts in this browser';
+    spScanGeminiAccountsBtn.addEventListener('click', handleSettingsScanGeminiAccounts);
+    accSelectWrap.appendChild(spFormAccountSelect);
+    accSelectWrap.appendChild(spScanGeminiAccountsBtn);
+    fAccSelect.appendChild(accSelectWrap);
+    const spGeminiAccountScanStatus = makeEl('p', 'yk-sp-hint yk-sp-hidden');
+    spGeminiAccountScanStatus.setAttribute('role', 'status');
+    spGeminiAccountScanStatus.setAttribute('aria-live', 'polite');
+    fAccSelect.appendChild(spGeminiAccountScanStatus);
+    spFormBrowserSessionSection.appendChild(fAccSelect);
+
+    const fAccIdx = makeEl('div', 'yk-sp-field');
+    fAccIdx.appendChild(makeEl('label', '', 'Manual Account Index (0–9)'));
+    const spFormAccountIndex = makeEl('input', '');
+    spFormAccountIndex.type = 'number';
+    spFormAccountIndex.min = '0';
+    spFormAccountIndex.max = '9';
+    spFormAccountIndex.step = '1';
+    spFormAccountIndex.value = '0';
+    spFormAccountIndex.style.maxWidth = '90px';
+    fAccIdx.appendChild(spFormAccountIndex);
+    fAccIdx.appendChild(makeEl('span', 'yk-sp-hint', 'Запасной вариант: 0 = /u/0, 1 = /u/1'));
+    spFormBrowserSessionSection.appendChild(fAccIdx);
+
+    spFormAccountSelect.addEventListener('change', () => {
+      const val = spFormAccountSelect.value;
+      if (val === '') return;
+      const idx = normalizeAccountIndexLocal(val);
+      spFormAccountIndex.value = String(idx);
+      const matched = settingsScannedGeminiAccounts.find((a) => a.accountIndex === idx);
+      const email =
+        matched && typeof matched.email === 'string' && matched.email.includes('@')
+          ? matched.email.trim()
+          : '';
+      settingsFormAccountEmail = email;
+      settingsFormAccountTier =
+        matched && typeof matched.planTier === 'string' ? matched.planTier.trim() : '';
+      if (email) {
+        maybeAutoSuggestSettingsGeminiName(email);
+      }
+      if (isGeminiWebProviderType(spFormProviderType.value)) {
+        renderSettingsFormModelOptions('gemini_web', {
+          filter: '',
+          preferredValue: spFormModelSelect.value,
+          accountIndex: idx,
+        });
+        void handleSettingsFetchModels();
+      }
+    });
+
+    const syncSettingsManualAccountIndex = () => {
+      const idx = normalizeAccountIndexLocal(spFormAccountIndex.value);
+      const matched = settingsScannedGeminiAccounts.find((a) => a.accountIndex === idx);
+      settingsFormAccountEmail =
+        matched && typeof matched.email === 'string' && matched.email.includes('@')
+          ? matched.email.trim()
+          : '';
+      settingsFormAccountTier =
+        matched && typeof matched.planTier === 'string' ? matched.planTier.trim() : '';
+      renderSettingsGeminiAccountDropdown(idx);
+      if (settingsFormAccountEmail) {
+        maybeAutoSuggestSettingsGeminiName(settingsFormAccountEmail);
+      }
+      if (isGeminiWebProviderType(spFormProviderType.value)) {
+        renderSettingsFormModelOptions('gemini_web', {
+          filter: '',
+          preferredValue: spFormModelSelect.value,
+          accountIndex: idx,
+        });
+      }
+    };
+    spFormAccountIndex.addEventListener('input', syncSettingsManualAccountIndex);
+    spFormAccountIndex.addEventListener('change', syncSettingsManualAccountIndex);
+
+    const autoDelWrap = makeEl('div', 'yk-sp-browser-session-check-wrap');
+    const autoDelLabel = makeEl('label', 'yk-sp-check-label');
+    const spFormAutoDeleteChat = makeEl('input', 'yk-sp-cb');
+    spFormAutoDeleteChat.type = 'checkbox';
+    spFormAutoDeleteChat.checked = true;
+    autoDelLabel.appendChild(spFormAutoDeleteChat);
+    autoDelLabel.appendChild(makeEl('span', '', 'Temporary chat & auto-delete'));
+    autoDelWrap.appendChild(autoDelLabel);
+    autoDelWrap.appendChild(makeEl('span', 'yk-sp-hint', 'Не сохранять разовые запросы в историю Gemini'));
+    spFormBrowserSessionSection.appendChild(autoDelWrap);
+
+    const sessionActions = makeEl('div', 'yk-sp-browser-session-actions');
+    const spCheckGeminiSessionBtn = makeEl('button', 'yk-sp-secondary-btn', 'Check Google Session');
+    spCheckGeminiSessionBtn.type = 'button';
+    spCheckGeminiSessionBtn.addEventListener('click', handleSettingsCheckGeminiSession);
+    sessionActions.appendChild(spCheckGeminiSessionBtn);
+    spFormBrowserSessionSection.appendChild(sessionActions);
+
+    const spGeminiSessionStatus = makeEl('p', 'yk-sp-hint yk-sp-hidden');
+    spGeminiSessionStatus.setAttribute('role', 'status');
+    spGeminiSessionStatus.setAttribute('aria-live', 'polite');
+    spFormBrowserSessionSection.appendChild(spGeminiSessionStatus);
+
+    spProviderForm.appendChild(spFormBrowserSessionSection);
 
     // Base URL row (always visible & editable)
     const fBase = makeEl('div', 'yk-sp-field');
@@ -5980,6 +7161,13 @@
       updateSettingsSelectedModelPreview();
     });
     fModel.appendChild(spFormCustomModelInput);
+
+    const spFormGeminiWebReasoningHint = makeEl(
+      'p',
+      'yk-sp-hint yk-sp-hidden',
+      'В веб-версии глубина рассуждений зависит от выбранной модели (Авто / Helium / Neon).'
+    );
+    fModel.appendChild(spFormGeminiWebReasoningHint);
 
     const spFormFetchStatus = makeEl('p', 'yk-sp-hint yk-sp-hidden');
     spFormFetchStatus.setAttribute('role', 'status');
@@ -6345,6 +7533,7 @@
     ui.spProvidersListView = spProvidersListView;
     ui.spProvidersList = spProvidersList;
     ui.spProvidersEmptyState = spProvidersEmptyState;
+    ui.spQuickConnectGeminiWebBtn = spQuickConnectGeminiWebBtn;
     ui.spProviderForm = spProviderForm;
     ui.spProviderFormTitle = spProviderFormTitle;
     ui.spCancelProviderTopBtn = spCancelProviderTopBtn;
@@ -6352,10 +7541,20 @@
     ui.spSaveProviderBtn = spSaveProviderBtn;
     ui.spFormProviderType = spFormProviderType;
     ui.spFormProviderName = spFormProviderName;
+    ui.spFormApiKeySection = fKey;
     ui.spFormApiKey = spFormApiKey;
     ui.spProviderKeyHint = spProviderKeyHint;
     ui.spProviderKeyLink = spProviderKeyLink;
     ui.spToggleFormKeyBtn = spToggleFormKeyBtn;
+    ui.spFormBrowserSessionSection = spFormBrowserSessionSection;
+    ui.spFormAccountSelect = spFormAccountSelect;
+    ui.spScanGeminiAccountsBtn = spScanGeminiAccountsBtn;
+    ui.spGeminiAccountScanStatus = spGeminiAccountScanStatus;
+    ui.spFormAccountIndex = spFormAccountIndex;
+    ui.spFormAutoDeleteChat = spFormAutoDeleteChat;
+    ui.spCheckGeminiSessionBtn = spCheckGeminiSessionBtn;
+    ui.spGeminiSessionStatus = spGeminiSessionStatus;
+    ui.spFormBaseUrlSection = fBase;
     ui.spFormBaseUrl = spFormBaseUrl;
     ui.spFormBaseUrlInputWrap = spFormBaseUrlInputWrap;
     ui.spFormBaseUrlCollapsedHint = spFormBaseUrlCollapsedHint;
@@ -6367,8 +7566,12 @@
     ui.spFormFetchModelsBtn = spFormFetchModelsBtn;
     ui.spFormCustomModelInput = spFormCustomModelInput;
     ui.spFormFetchStatus = spFormFetchStatus;
+    ui.spFormGeminiWebReasoningHint = spFormGeminiWebReasoningHint;
+    ui.spFormReasoningVisionRow = rowRV;
+    ui.spFormReasoningField = fReason;
     ui.spFormReasoningLevel = spFormReasoningLevel;
     ui.spFormSupportsVision = spFormSupportsVision;
+    ui.spFormPricingRow = rowPrice;
     ui.spFormInputPrice = spFormInputPrice;
     ui.spFormOutputPrice = spFormOutputPrice;
     ui.spFormErrorHint = spFormErrorHint;

@@ -8,6 +8,7 @@ import {
 
 const PROVIDER_ORDER = [
   'gemini',
+  'gemini_web',
   'mistral',
   'openrouter',
   'groq',
@@ -52,6 +53,7 @@ const elements = {
   providersListView: document.getElementById('providersListView'),
   providersList: document.getElementById('providersList'),
   providersEmptyState: document.getElementById('providersEmptyState'),
+  quickConnectGeminiWebBtn: document.getElementById('quickConnectGeminiWebBtn'),
 
   // Add / Edit form
   providerForm: document.getElementById('providerForm'),
@@ -61,10 +63,20 @@ const elements = {
   saveProviderBtn: document.getElementById('saveProviderBtn'),
   formProviderType: document.getElementById('formProviderType'),
   formProviderName: document.getElementById('formProviderName'),
+  formApiKeySection: document.getElementById('formApiKeySection'),
   formApiKey: document.getElementById('formApiKey'),
   providerKeyLink: document.getElementById('providerKeyLink'),
   providerKeyHint: document.getElementById('providerKeyHint'),
   toggleFormKeyBtn: document.getElementById('toggleFormKeyBtn'),
+  formBrowserSessionSection: document.getElementById('formBrowserSessionSection'),
+  formAccountSelect: document.getElementById('formAccountSelect'),
+  scanGeminiAccountsBtn: document.getElementById('scanGeminiAccountsBtn'),
+  geminiAccountScanStatus: document.getElementById('geminiAccountScanStatus'),
+  formAccountIndex: document.getElementById('formAccountIndex'),
+  formAutoDeleteChat: document.getElementById('formAutoDeleteChat'),
+  checkGeminiSessionBtn: document.getElementById('checkGeminiSessionBtn'),
+  geminiSessionStatus: document.getElementById('geminiSessionStatus'),
+  formBaseUrlSection: document.getElementById('formBaseUrlSection'),
   formBaseUrl: document.getElementById('formBaseUrl'),
   formBaseUrlInputWrap: document.getElementById('formBaseUrlInputWrap'),
   formBaseUrlCollapsedHint: document.getElementById('formBaseUrlCollapsedHint'),
@@ -76,8 +88,12 @@ const elements = {
   formFetchModelsBtn: document.getElementById('formFetchModelsBtn'),
   formCustomModelInput: document.getElementById('formCustomModelInput'),
   formFetchStatus: document.getElementById('formFetchStatus'),
+  formGeminiWebReasoningHint: document.getElementById('formGeminiWebReasoningHint'),
+  formReasoningVisionRow: document.getElementById('formReasoningVisionRow'),
+  formReasoningField: document.getElementById('formReasoningField'),
   formReasoningLevel: document.getElementById('formReasoningLevel'),
   formSupportsVision: document.getElementById('formSupportsVision'),
+  formPricingRow: document.getElementById('formPricingRow'),
   formInputPrice: document.getElementById('formInputPrice'),
   formOutputPrice: document.getElementById('formOutputPrice'),
   formErrorHint: document.getElementById('formErrorHint'),
@@ -147,6 +163,22 @@ const expandedLogIds = new Set();
 // Form state
 let editingProfileId = null;
 let formBaseUrlExpanded = false;
+let formAccountEmail = '';
+let formAccountTier = '';
+let formModelLabel = '';
+let scannedGeminiAccounts = [];
+let geminiAccountsScannedInForm = false;
+let isScanningGeminiAccounts = false;
+let lastAutoSuggestedGeminiName = '';
+
+const GEMINI_WEB_HEX_MODEL_RE = /^[0-9a-f]{16}$/;
+const GEMINI_WEB_AUTO_MODEL_ENTRY = Object.freeze({
+  id: 'auto',
+  name: 'Auto',
+  subtitle: '',
+  label: 'Auto (модель по умолчанию)',
+  isThinking: false,
+});
 
 // ---------------------------------------------------------------------------
 // Utility Helpers
@@ -210,6 +242,154 @@ function formatPriceInput(val) {
   return String(num);
 }
 
+function isGeminiWebProviderType(providerType) {
+  if (providerType === 'gemini_web') return true;
+  const preset = PROVIDER_PRESETS[providerType];
+  return Boolean(preset && (preset.protocol === 'gemini_web' || preset.requiresApiKey === false));
+}
+
+function isGeminiWebProfile(profile) {
+  if (!profile || typeof profile !== 'object') return false;
+  return profile.protocol === 'gemini_web' || isGeminiWebProviderType(profile.providerType);
+}
+
+function isProfileConfigured(profile) {
+  if (!profile || typeof profile !== 'object' || profile.enabled === false) return false;
+  if (isGeminiWebProfile(profile)) return true;
+  return typeof profile.apiKey === 'string' && profile.apiKey.trim().length > 0;
+}
+
+function normalizeAccountIndex(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Math.min(9, Math.max(0, Math.floor(num)));
+}
+
+function getFetchedModelsCacheKey(providerType, accountIndex = 0) {
+  if (isGeminiWebProviderType(providerType)) {
+    return `gemini_web:u${normalizeAccountIndex(accountIndex)}`;
+  }
+  return providerType;
+}
+
+function normalizeModelEntry(item) {
+  if (typeof item === 'string') {
+    const clean = item.trim();
+    if (!clean) return null;
+    if (clean === 'auto') {
+      return { ...GEMINI_WEB_AUTO_MODEL_ENTRY };
+    }
+    return { id: clean, name: clean, subtitle: '', label: clean, isThinking: false };
+  }
+  if (item && typeof item === 'object') {
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id) return null;
+    if (id === 'auto') {
+      return {
+        id: 'auto',
+        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'Auto',
+        subtitle: typeof item.subtitle === 'string' ? item.subtitle.trim() : '',
+        label:
+          typeof item.label === 'string' && item.label.trim()
+            ? item.label.trim()
+            : 'Auto (модель по умолчанию)',
+        isThinking: false,
+      };
+    }
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
+    const subtitle = typeof item.subtitle === 'string' ? item.subtitle.trim() : '';
+    const label =
+      typeof item.label === 'string' && item.label.trim()
+        ? item.label.trim()
+        : subtitle && subtitle.toLowerCase() !== name.toLowerCase()
+          ? `${name} — ${subtitle}`
+          : name;
+    return {
+      id,
+      name,
+      subtitle,
+      label,
+      isThinking: Boolean(item.isThinking),
+    };
+  }
+  return null;
+}
+
+function getTierBadgeMeta(rawTier) {
+  const clean = typeof rawTier === 'string' ? rawTier.trim() : '';
+  if (!clean) return null;
+  const lower = clean.toLowerCase();
+  if (lower === 'unknown') return null;
+  if (lower === 'ultra') return { tier: 'Ultra', upper: 'ULTRA', className: 'tier-ultra' };
+  if (lower === 'pro') return { tier: 'Pro', upper: 'PRO', className: 'tier-pro' };
+  if (lower === 'plus') return { tier: 'Plus', upper: 'PLUS', className: 'tier-plus' };
+  if (lower === 'free') return { tier: 'Free', upper: 'FREE', className: 'tier-free' };
+  return { tier: clean, upper: clean.toUpperCase(), className: 'tier-free' };
+}
+
+function getDisplayModelLabel(profile) {
+  if (!profile || typeof profile !== 'object') return '—';
+  const rawModel = typeof profile.model === 'string' ? profile.model.trim() : '';
+  if (isGeminiWebProfile(profile)) {
+    if (typeof profile.modelLabel === 'string' && profile.modelLabel.trim()) {
+      return profile.modelLabel.trim();
+    }
+    const cacheKey = getFetchedModelsCacheKey('gemini_web', profile.accountIndex);
+    const cachedList = Array.isArray(fetchedModelsByProvider[cacheKey])
+      ? fetchedModelsByProvider[cacheKey]
+      : [];
+    const matched = cachedList.find((m) => m && m.id === rawModel);
+    if (matched) {
+      return matched.name || matched.label || rawModel;
+    }
+    if (!rawModel || rawModel.toLowerCase() === 'auto') {
+      return 'Auto';
+    }
+    if (GEMINI_WEB_HEX_MODEL_RE.test(rawModel)) {
+      return `${rawModel.slice(0, 8)}…`;
+    }
+    return rawModel;
+  }
+  return rawModel || '—';
+}
+
+function formatBrowserSessionLabel(profile) {
+  const idx = normalizeAccountIndex(profile?.accountIndex);
+  const email = typeof profile?.accountEmail === 'string' ? profile.accountEmail.trim() : '';
+  if (email) {
+    return profile?.autoDeleteChat !== false
+      ? `${email} (/u/${idx}) • Temp`
+      : `${email} (/u/${idx})`;
+  }
+  return profile?.autoDeleteChat !== false
+    ? `Browser /u/${idx} • Temp Chat`
+    : `Browser /u/${idx}`;
+}
+
+function renderSessionTestStatus(message = '', tone = '', includeOpenLink = false) {
+  const el = elements.geminiSessionStatus;
+  if (!el) return;
+  el.textContent = '';
+  el.classList.remove('hidden', 'error', 'success');
+  if (!message) {
+    el.classList.add('hidden');
+    return;
+  }
+  el.appendChild(document.createTextNode(message));
+  if (includeOpenLink) {
+    const link = document.createElement('a');
+    link.href = 'https://gemini.google.com/app';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.className = 'session-status-link';
+    link.textContent = 'Open Gemini ↗';
+    el.appendChild(link);
+  }
+  if (tone === 'error' || tone === 'success') {
+    el.classList.add(tone);
+  }
+}
+
 function generateProfileId() {
   return `prof_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -239,9 +419,31 @@ function normalizeFetchedModelsMap(raw) {
   if (typeof raw === 'object') {
     const out = {};
     for (const [key, list] of Object.entries(raw)) {
-      if (Array.isArray(list)) {
+      if (!Array.isArray(list)) continue;
+      if (key.startsWith('gemini_web')) {
+        const seen = new Set();
+        const normalized = [];
+        for (const item of list) {
+          const entry = normalizeModelEntry(item);
+          if (entry && !seen.has(entry.id)) {
+            seen.add(entry.id);
+            normalized.push(entry);
+          }
+        }
+        out[key] = normalized;
+      } else {
         out[key] = Array.from(
-          new Set(list.filter((item) => typeof item === 'string' && item.trim()).map((s) => s.trim()))
+          new Set(
+            list
+              .map((item) =>
+                typeof item === 'string'
+                  ? item.trim()
+                  : item && typeof item.id === 'string'
+                    ? item.id.trim()
+                    : ''
+              )
+              .filter(Boolean)
+          )
         );
       }
     }
@@ -277,7 +479,7 @@ function normalizeLocalProfilesStore(raw) {
   let activeProfileId = typeof src.activeProfileId === 'string' ? src.activeProfileId.trim() : '';
   if (!activeProfileId || !list.some((p) => p.id === activeProfileId && p.enabled !== false)) {
     const fallback =
-      list.find((p) => p.enabled !== false && p.apiKey && p.apiKey.trim()) ||
+      list.find((p) => isProfileConfigured(p)) ||
       list.find((p) => p.enabled !== false);
     activeProfileId = fallback ? fallback.id : '';
   }
@@ -326,9 +528,19 @@ function renderActiveStrip() {
     return;
   }
 
-  const label = `${isLocked ? '🔒 ' : ''}${active.name} • ${active.model}`;
+  const modelDisplay = getDisplayModelLabel(active);
+  const label = `${isLocked ? '🔒 ' : ''}${active.name} • ${modelDisplay}`;
   elements.activeProviderLabel.textContent = label;
-  elements.activeProviderLabel.title = `${label}${active.apiKey ? ` (${maskApiKey(active.apiKey)})` : ' (No API key)'}${isLocked ? ' [LOCKED: no auto-switch]' : ''}`;
+  const tierSuffix =
+    isGeminiWebProfile(active) && active.accountTier
+      ? ` [${String(active.accountTier).toUpperCase()}]`
+      : '';
+  const credHint = isGeminiWebProfile(active)
+    ? ` (${formatBrowserSessionLabel(active)}${tierSuffix})`
+    : active.apiKey
+      ? ` (${maskApiKey(active.apiKey)})`
+      : ' (No API key)';
+  elements.activeProviderLabel.title = `${label}${credHint}${isLocked ? ' [LOCKED: no auto-switch]' : ''}`;
 
   const statusInfo = getProfileStatusInfo(active, true, now);
   elements.activeStatusDot.classList.add(statusInfo.key);
@@ -379,9 +591,7 @@ function updateCooldownTickers() {
 
 function renderProvidersList() {
   const { profiles, activeProfileId } = profilesStore;
-  const enabledReadyCount = profiles.filter(
-    (p) => p.enabled !== false && p.apiKey && p.apiKey.trim()
-  ).length;
+  const enabledReadyCount = profiles.filter((p) => isProfileConfigured(p)).length;
   elements.providersCountBadge.textContent =
     profiles.length > 0 ? `${enabledReadyCount}/${profiles.length}` : '0';
 
@@ -486,19 +696,41 @@ function renderProvidersList() {
       lineTop.appendChild(vision);
     }
 
-    const keyEl = document.createElement('span');
-    const masked = maskApiKey(profile.apiKey);
-    keyEl.className = masked ? 'masked-key' : 'masked-key missing';
-    keyEl.textContent = masked || 'No key';
-    lineTop.appendChild(keyEl);
+    if (isGeminiWebProfile(profile)) {
+      const sessionPill = document.createElement('span');
+      sessionPill.className = 'session-pill';
+      const sessionLabel = formatBrowserSessionLabel(profile);
+      sessionPill.textContent = sessionLabel;
+      sessionPill.title = `${sessionLabel} — Uses your logged-in Google Gemini browser session (no API key needed)`;
+      lineTop.appendChild(sessionPill);
+
+      const tierMeta = getTierBadgeMeta(profile.accountTier);
+      if (tierMeta) {
+        const tierPill = document.createElement('span');
+        tierPill.className = `tier-pill ${tierMeta.className}`;
+        tierPill.textContent = tierMeta.upper;
+        tierPill.title = `Gemini subscription tier: ${tierMeta.tier}`;
+        lineTop.appendChild(tierPill);
+      }
+    } else {
+      const keyEl = document.createElement('span');
+      const masked = maskApiKey(profile.apiKey);
+      keyEl.className = masked ? 'masked-key' : 'masked-key missing';
+      keyEl.textContent = masked || 'No key';
+      lineTop.appendChild(keyEl);
+    }
 
     const lineBottom = document.createElement('div');
     lineBottom.className = 'provider-line-bottom';
 
     const modelBadge = document.createElement('span');
     modelBadge.className = 'model-badge';
-    modelBadge.textContent = profile.model || '—';
-    modelBadge.title = profile.model || '';
+    const modelDisplay = getDisplayModelLabel(profile);
+    modelBadge.textContent = modelDisplay;
+    modelBadge.title =
+      profile.model && modelDisplay !== profile.model
+        ? `${modelDisplay} (${profile.model})`
+        : profile.model || '';
     lineBottom.appendChild(modelBadge);
 
     if (profile.reasoningLevel && profile.reasoningLevel !== 'default') {
@@ -623,7 +855,7 @@ async function deleteProfile(profileId) {
   let nextActiveId = profilesStore.activeProfileId;
   if (nextActiveId === profileId) {
     const fallback =
-      nextProfiles.find((p) => p.enabled !== false && p.apiKey && p.apiKey.trim()) ||
+      nextProfiles.find((p) => isProfileConfigured(p)) ||
       nextProfiles.find((p) => p.enabled !== false);
     nextActiveId = fallback ? fallback.id : '';
   }
@@ -653,7 +885,36 @@ function populateProviderTypeDropdown() {
   }
 }
 
-function getCombinedModelsForProvider(providerType) {
+function getCombinedModelEntries(providerType, accountIndex = null) {
+  if (isGeminiWebProviderType(providerType)) {
+    const idx =
+      accountIndex !== null && accountIndex !== undefined
+        ? normalizeAccountIndex(accountIndex)
+        : normalizeAccountIndex(elements.formAccountIndex?.value);
+    const cacheKey = getFetchedModelsCacheKey('gemini_web', idx);
+    const cached = Array.isArray(fetchedModelsByProvider[cacheKey])
+      ? fetchedModelsByProvider[cacheKey]
+      : [];
+    const merged = [];
+    const seen = new Set();
+    const pushEntry = (raw) => {
+      const entry = normalizeModelEntry(raw);
+      if (entry && !seen.has(entry.id)) {
+        seen.add(entry.id);
+        merged.push(entry);
+      }
+    };
+    if (cached.length > 0) {
+      for (const item of cached) {
+        pushEntry(item);
+      }
+    }
+    if (merged.length === 0) {
+      pushEntry(GEMINI_WEB_AUTO_MODEL_ENTRY);
+    }
+    return merged;
+  }
+
   const preset = PROVIDER_PRESETS[providerType] || PROVIDER_PRESETS.custom;
   const presetModels = Array.isArray(preset.presetModels) ? preset.presetModels : [];
   const fetched = Array.isArray(fetchedModelsByProvider[providerType])
@@ -662,21 +923,27 @@ function getCombinedModelsForProvider(providerType) {
   const merged = [];
   const seen = new Set();
   for (const m of [...presetModels, ...fetched]) {
-    const clean = typeof m === 'string' ? m.trim() : '';
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
-      merged.push(clean);
+    const entry = normalizeModelEntry(m);
+    if (entry && !seen.has(entry.id)) {
+      seen.add(entry.id);
+      merged.push(entry);
     }
   }
   return merged;
 }
 
-function renderFormModelOptions(providerType, { filter = '', preferredValue = '' } = {}) {
-  const allModels = getCombinedModelsForProvider(providerType);
+function renderFormModelOptions(providerType, { filter = '', preferredValue = '', accountIndex = null } = {}) {
+  const allEntries = getCombinedModelEntries(providerType, accountIndex);
   const query = String(filter || '').trim().toLowerCase();
   const filtered = query
-    ? allModels.filter((id) => id.toLowerCase().includes(query))
-    : allModels;
+    ? allEntries.filter(
+        (entry) =>
+          entry.id.toLowerCase().includes(query) ||
+          entry.name.toLowerCase().includes(query) ||
+          entry.subtitle.toLowerCase().includes(query) ||
+          entry.label.toLowerCase().includes(query)
+      )
+    : allEntries;
 
   const previous = preferredValue || elements.formModelSelect.value;
   elements.formModelSelect.textContent = '';
@@ -684,46 +951,89 @@ function renderFormModelOptions(providerType, { filter = '', preferredValue = ''
   if (filtered.length === 0) {
     const opt = document.createElement('option');
     opt.value = '';
-    opt.textContent = allModels.length === 0 ? '— Use custom model ID below —' : '— No matching preset/fetched models —';
+    opt.textContent =
+      allEntries.length === 0
+        ? '— Use custom model ID below —'
+        : '— No matching preset/fetched models —';
     elements.formModelSelect.appendChild(opt);
   } else {
-    for (const modelId of filtered) {
+    for (const entry of filtered) {
       const opt = document.createElement('option');
-      opt.value = modelId;
-      opt.textContent = modelId;
+      opt.value = entry.id;
+      opt.textContent = entry.label;
       elements.formModelSelect.appendChild(opt);
     }
   }
 
-  if (previous && filtered.includes(previous)) {
+  if (previous && filtered.some((e) => e.id === previous)) {
     elements.formModelSelect.value = previous;
   } else if (filtered.length > 0) {
-    elements.formModelSelect.value = filtered[0];
+    elements.formModelSelect.value = filtered[0].id;
   }
 
   updateFormSelectedModelPreview();
 }
 
-function getEffectiveFormModelId() {
+function getEffectiveFormModelSelection() {
   const customTyped = elements.formCustomModelInput.value.trim();
   const dropdownVal = elements.formModelSelect.value.trim();
   const providerType = elements.formProviderType.value;
-  const allModels = getCombinedModelsForProvider(providerType);
+  const allEntries = getCombinedModelEntries(providerType);
+  const isGeminiWeb = isGeminiWebProviderType(providerType);
 
   if (customTyped) {
-    // If the user typed a partial filter that matches dropdown, use custom only if it's an exact match
-    // or doesn't match any known model as a prefix/substring? Better: always show exact choice clearly.
-    if (allModels.includes(customTyped)) {
-      return customTyped;
+    const exactMatch = allEntries.find((e) => e.id === customTyped);
+    if (exactMatch) {
+      return { id: exactMatch.id, name: exactMatch.name, label: exactMatch.label };
     }
-    return customTyped;
+    if (isGeminiWeb) {
+      if (GEMINI_WEB_HEX_MODEL_RE.test(customTyped) || customTyped.toLowerCase() === 'auto') {
+        const name =
+          customTyped.toLowerCase() === 'auto'
+            ? GEMINI_WEB_AUTO_MODEL_ENTRY.name
+            : formModelLabel && editingProfileId
+              ? formModelLabel
+              : customTyped;
+        const label =
+          customTyped.toLowerCase() === 'auto'
+            ? GEMINI_WEB_AUTO_MODEL_ENTRY.label
+            : name;
+        return { id: customTyped, name, label };
+      }
+      if (dropdownVal) {
+        const ddEntry = allEntries.find((e) => e.id === dropdownVal);
+        return {
+          id: dropdownVal,
+          name: ddEntry ? ddEntry.name : dropdownVal,
+          label: ddEntry ? ddEntry.label : dropdownVal,
+        };
+      }
+    }
+    return { id: customTyped, name: customTyped, label: customTyped };
   }
-  return dropdownVal;
+
+  if (dropdownVal) {
+    const ddEntry = allEntries.find((e) => e.id === dropdownVal);
+    return {
+      id: dropdownVal,
+      name: ddEntry ? ddEntry.name : dropdownVal,
+      label: ddEntry ? ddEntry.label : dropdownVal,
+    };
+  }
+
+  return { id: '', name: '', label: '' };
+}
+
+function getEffectiveFormModelId() {
+  return getEffectiveFormModelSelection().id;
 }
 
 function updateFormSelectedModelPreview() {
-  const modelId = getEffectiveFormModelId();
-  elements.formSelectedModelPreview.textContent = modelId ? `Using: ${modelId}` : '';
+  const { id, name, label } = getEffectiveFormModelSelection();
+  const display = name || label || id;
+  elements.formSelectedModelPreview.textContent = display ? `Using: ${display}` : '';
+  elements.formSelectedModelPreview.title =
+    id && (label || display) !== id ? `${label || display} (${id})` : display;
 }
 
 function requiresEditableBaseUrl(providerType) {
@@ -743,11 +1053,20 @@ function updateBaseUrlVisibility(providerType) {
 
 function updateReasoningAvailability(providerType) {
   const preset = PROVIDER_PRESETS[providerType] || PROVIDER_PRESETS.custom;
-  const supported = Boolean(preset.supportsReasoning);
+  const isGeminiWeb = isGeminiWebProviderType(providerType);
+  const supported = Boolean(preset.supportsReasoning) && !isGeminiWeb;
+  const defaultOpt = elements.formReasoningLevel.querySelector('option[value="default"]');
+  if (defaultOpt) {
+    defaultOpt.textContent = isGeminiWeb
+      ? 'Через выбор модели (Fast / Thinking / Pro)'
+      : 'Default (off)';
+  }
   elements.formReasoningLevel.disabled = !supported;
   if (!supported) {
     elements.formReasoningLevel.value = 'default';
-    elements.formReasoningLevel.title = `${preset.name} does not use reasoning effort parameters.`;
+    elements.formReasoningLevel.title = isGeminiWeb
+      ? 'На Gemini Web уровень рассуждения выбирается моделью (Fast / Thinking / Pro).'
+      : `${preset.name} does not use reasoning effort parameters.`;
   } else {
     elements.formReasoningLevel.title = 'Optional reasoning/thinking effort level.';
   }
@@ -776,15 +1095,293 @@ function updateApiKeyLink(providerType) {
   }
 }
 
+function updateProviderFormMode(providerType) {
+  const isGeminiWeb = isGeminiWebProviderType(providerType);
+  if (elements.formApiKeySection) {
+    elements.formApiKeySection.classList.toggle('hidden', isGeminiWeb);
+  }
+  if (elements.formBaseUrlSection) {
+    elements.formBaseUrlSection.classList.toggle('hidden', isGeminiWeb);
+  }
+  if (elements.formBrowserSessionSection) {
+    elements.formBrowserSessionSection.classList.toggle('hidden', !isGeminiWeb);
+  }
+  if (elements.formReasoningField) {
+    elements.formReasoningField.classList.toggle('hidden', isGeminiWeb);
+  }
+  if (elements.formReasoningVisionRow) {
+    elements.formReasoningVisionRow.style.gridTemplateColumns = isGeminiWeb ? '1fr' : '';
+  }
+  if (elements.formPricingRow) {
+    elements.formPricingRow.classList.toggle('hidden', isGeminiWeb);
+  }
+  if (elements.formGeminiWebReasoningHint) {
+    elements.formGeminiWebReasoningHint.classList.toggle('hidden', !isGeminiWeb);
+  }
+  if (elements.formFetchModelsBtn) {
+    elements.formFetchModelsBtn.classList.remove('hidden');
+    elements.formFetchModelsBtn.title = isGeminiWeb
+      ? 'Загрузить доступные модели из вашего аккаунта gemini.google.com'
+      : 'Fetch available models from this provider API';
+  }
+  if (!isGeminiWeb) {
+    renderSessionTestStatus('');
+    setHint(elements.geminiAccountScanStatus, '');
+  }
+}
+
+function isDefaultOrAutoGeminiName(nameVal) {
+  const trimmed = String(nameVal || '').trim();
+  if (!trimmed) return true;
+  const presetName = PROVIDER_PRESETS.gemini_web?.name || 'Gemini Web (Browser Session)';
+  if (
+    trimmed === presetName ||
+    trimmed === 'Gemini Web (Browser Session)' ||
+    trimmed === 'Gemini Web'
+  ) {
+    return true;
+  }
+  if (lastAutoSuggestedGeminiName && trimmed === lastAutoSuggestedGeminiName) {
+    return true;
+  }
+  return /^Gemini Web \([^)]+\)$/.test(trimmed);
+}
+
+function maybeAutoSuggestGeminiName(email) {
+  const cleanEmail = typeof email === 'string' ? email.trim() : '';
+  if (!cleanEmail || !cleanEmail.includes('@')) return;
+  if (isDefaultOrAutoGeminiName(elements.formProviderName.value)) {
+    const suggested = `Gemini Web (${cleanEmail})`;
+    elements.formProviderName.value = suggested;
+    lastAutoSuggestedGeminiName = suggested;
+  }
+}
+
+function applyAccountOptionTierStyle(opt, rawTier) {
+  const tierMeta = getTierBadgeMeta(rawTier);
+  if (!tierMeta) return;
+  if (tierMeta.className === 'tier-ultra') {
+    opt.style.fontWeight = '700';
+    opt.style.color = '#6d28d9';
+  } else if (tierMeta.className === 'tier-pro') {
+    opt.style.fontWeight = '700';
+    opt.style.color = '#b45309';
+  } else if (tierMeta.className === 'tier-plus') {
+    opt.style.fontWeight = '600';
+    opt.style.color = '#1d4ed8';
+  } else {
+    opt.style.color = '#64748b';
+  }
+}
+
+function renderGeminiAccountDropdown(selectedIndex) {
+  const select = elements.formAccountSelect;
+  if (!select) return;
+  const idx = normalizeAccountIndex(selectedIndex);
+  select.textContent = '';
+
+  if (scannedGeminiAccounts.length === 0) {
+    const opt = document.createElement('option');
+    if (formAccountEmail) {
+      const tierMeta = getTierBadgeMeta(formAccountTier);
+      const tierTag = tierMeta ? ` [${tierMeta.upper}]` : '';
+      opt.value = String(idx);
+      opt.textContent = `/u/${idx} — ${formAccountEmail}${tierTag}`;
+      applyAccountOptionTierStyle(opt, formAccountTier);
+    } else {
+      opt.value = '';
+      opt.textContent = '— Нажмите «Найти аккаунты» —';
+    }
+    select.appendChild(opt);
+    return;
+  }
+
+  let matched = false;
+  for (const acc of scannedGeminiAccounts) {
+    const opt = document.createElement('option');
+    opt.value = String(acc.accountIndex);
+    const tierMeta = getTierBadgeMeta(acc.planTier);
+    const tierTag = tierMeta ? ` [${tierMeta.upper}]` : '';
+    opt.textContent = `/u/${acc.accountIndex} — ${acc.email}${tierTag}`;
+    applyAccountOptionTierStyle(opt, acc.planTier);
+    select.appendChild(opt);
+    if (acc.accountIndex === idx) {
+      matched = true;
+    }
+  }
+
+  if (matched) {
+    select.value = String(idx);
+  } else {
+    const customOpt = document.createElement('option');
+    customOpt.value = '';
+    customOpt.textContent = `— Вручную (/u/${idx}) —`;
+    select.insertBefore(customOpt, select.firstChild);
+    select.value = '';
+  }
+}
+
+async function cacheGeminiWebModelsForAccount(accountIndex, models) {
+  if (!Array.isArray(models) || models.length === 0) return;
+  const cacheKey = getFetchedModelsCacheKey('gemini_web', accountIndex);
+  const normalized = [];
+  const seen = new Set();
+  for (const item of models) {
+    const entry = normalizeModelEntry(item);
+    if (entry && !seen.has(entry.id)) {
+      seen.add(entry.id);
+      normalized.push(entry);
+    }
+  }
+  if (normalized.length === 0) return;
+  fetchedModelsByProvider = {
+    ...fetchedModelsByProvider,
+    [cacheKey]: normalized,
+  };
+  await chrome.storage.local.set({ [STORAGE_KEYS.FETCHED_MODELS]: fetchedModelsByProvider });
+}
+
+async function handleScanGeminiAccounts() {
+  if (isScanningGeminiAccounts) return;
+  isScanningGeminiAccounts = true;
+  geminiAccountsScannedInForm = true;
+
+  const btn = elements.scanGeminiAccountsBtn;
+  const prevLabel = btn ? btn.textContent : 'Найти аккаунты';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Поиск…';
+  }
+  setHint(elements.geminiAccountScanStatus, 'Поиск аккаунтов...');
+
+  try {
+    const res = await sendBgMessage({ type: 'LIST_GEMINI_WEB_ACCOUNTS' });
+    if (res && res.ok) {
+      scannedGeminiAccounts = Array.isArray(res.accounts) ? res.accounts : [];
+      let anyCached = false;
+      const nextMap = { ...fetchedModelsByProvider };
+      for (const acc of scannedGeminiAccounts) {
+        if (acc && Array.isArray(acc.models) && acc.models.length > 0) {
+          const cacheKey = getFetchedModelsCacheKey('gemini_web', acc.accountIndex);
+          const normalized = [];
+          const seen = new Set();
+          for (const item of acc.models) {
+            const entry = normalizeModelEntry(item);
+            if (entry && !seen.has(entry.id)) {
+              seen.add(entry.id);
+              normalized.push(entry);
+            }
+          }
+          if (normalized.length > 0) {
+            nextMap[cacheKey] = normalized;
+            anyCached = true;
+          }
+        }
+      }
+      if (anyCached) {
+        fetchedModelsByProvider = nextMap;
+        await chrome.storage.local.set({ [STORAGE_KEYS.FETCHED_MODELS]: fetchedModelsByProvider });
+      }
+
+      const currentIdx = normalizeAccountIndex(elements.formAccountIndex?.value);
+      let selected = scannedGeminiAccounts.find((a) => a.accountIndex === currentIdx) || null;
+      if (!selected && !editingProfileId && scannedGeminiAccounts.length > 0) {
+        selected = scannedGeminiAccounts[0];
+      }
+      if (selected) {
+        if (elements.formAccountIndex) {
+          elements.formAccountIndex.value = String(selected.accountIndex);
+        }
+        const email =
+          typeof selected.email === 'string' && selected.email.includes('@')
+            ? selected.email.trim()
+            : '';
+        if (email) {
+          formAccountEmail = email;
+          maybeAutoSuggestGeminiName(email);
+        }
+        if (typeof selected.planTier === 'string' && selected.planTier.trim()) {
+          formAccountTier = selected.planTier.trim();
+        }
+      }
+      const activeIdx = normalizeAccountIndex(elements.formAccountIndex?.value);
+      renderGeminiAccountDropdown(activeIdx);
+      if (isGeminiWebProviderType(elements.formProviderType.value)) {
+        const currentChoice =
+          elements.formCustomModelInput.value.trim() || elements.formModelSelect.value;
+        renderFormModelOptions('gemini_web', {
+          filter: '',
+          preferredValue: currentChoice,
+          accountIndex: activeIdx,
+        });
+        if (
+          currentChoice &&
+          (getCombinedModelEntries('gemini_web', activeIdx).some((e) => e.id === currentChoice) ||
+            currentChoice.toLowerCase() === 'auto')
+        ) {
+          elements.formCustomModelInput.value = '';
+          updateFormSelectedModelPreview();
+        }
+      }
+      if (scannedGeminiAccounts.length > 0) {
+        setHint(
+          elements.geminiAccountScanStatus,
+          `Найдено аккаунтов: ${scannedGeminiAccounts.length}`,
+          'success'
+        );
+      } else {
+        setHint(
+          elements.geminiAccountScanStatus,
+          'Аккаунты не найдены. Войдите в gemini.google.com.',
+          'error'
+        );
+      }
+    } else {
+      scannedGeminiAccounts = [];
+      renderGeminiAccountDropdown(normalizeAccountIndex(elements.formAccountIndex?.value));
+      setHint(
+        elements.geminiAccountScanStatus,
+        res?.error || 'Не удалось найти аккаунты Google.',
+        'error'
+      );
+    }
+  } catch (err) {
+    scannedGeminiAccounts = [];
+    renderGeminiAccountDropdown(normalizeAccountIndex(elements.formAccountIndex?.value));
+    setHint(
+      elements.geminiAccountScanStatus,
+      err?.message || 'Ошибка поиска аккаунтов Google.',
+      'error'
+    );
+  } finally {
+    isScanningGeminiAccounts = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+    }
+  }
+}
+
 function applyPresetToForm(providerType, { keepApiKey = true } = {}) {
   const preset = PROVIDER_PRESETS[providerType] || PROVIDER_PRESETS.custom;
+  const isGeminiWeb = isGeminiWebProviderType(providerType);
   elements.formProviderName.value = preset.name;
   elements.formBaseUrl.value = preset.baseUrl;
-  elements.formSupportsVision.checked = Boolean(preset.supportsVisionDefault);
+  elements.formSupportsVision.checked = isGeminiWeb ? true : Boolean(preset.supportsVisionDefault);
   elements.formCustomModelInput.value = '';
   if (!keepApiKey) {
     elements.formApiKey.value = '';
   }
+  if (isGeminiWeb) {
+    formAccountEmail = '';
+    formAccountTier = '';
+    formModelLabel = '';
+    lastAutoSuggestedGeminiName = '';
+    if (elements.formAccountIndex) elements.formAccountIndex.value = '0';
+    if (elements.formAutoDeleteChat) elements.formAutoDeleteChat.checked = true;
+    renderGeminiAccountDropdown(0);
+  }
+  updateProviderFormMode(providerType);
   formBaseUrlExpanded = requiresEditableBaseUrl(providerType);
   updateBaseUrlVisibility(providerType);
   updateReasoningAvailability(providerType);
@@ -795,10 +1392,21 @@ function applyPresetToForm(providerType, { keepApiKey = true } = {}) {
   renderFormModelOptions(providerType, { preferredValue: preset.defaultModel });
   setHint(elements.formFetchStatus, '');
   setHint(elements.formErrorHint, '');
+  renderSessionTestStatus('');
+  if (isGeminiWeb && !geminiAccountsScannedInForm) {
+    void handleScanGeminiAccounts();
+  }
 }
 
 function openProviderForm(profile = null) {
   editingProfileId = profile ? profile.id : null;
+  geminiAccountsScannedInForm = false;
+  scannedGeminiAccounts = [];
+  formAccountEmail = '';
+  formAccountTier = '';
+  formModelLabel = '';
+  lastAutoSuggestedGeminiName = '';
+  setHint(elements.geminiAccountScanStatus, '');
   elements.providerFormTitle.textContent = profile ? `Edit ${profile.name}` : 'Add Provider';
 
   // Reset key visibility
@@ -812,6 +1420,7 @@ function openProviderForm(profile = null) {
       : 'custom';
     const preset = PROVIDER_PRESETS[providerType];
 
+    const isGeminiWeb = isGeminiWebProviderType(providerType);
     elements.formProviderType.value = providerType;
     elements.formProviderName.value = profile.name || preset.name;
     elements.formApiKey.value = profile.apiKey || '';
@@ -819,7 +1428,23 @@ function openProviderForm(profile = null) {
     elements.formSupportsVision.checked = profile.supportsVision !== false;
     elements.formInputPrice.value = formatPriceInput(profile.pricing?.input ?? 0);
     elements.formOutputPrice.value = formatPriceInput(profile.pricing?.output ?? 0);
+    if (elements.formAccountIndex) {
+      elements.formAccountIndex.value = String(normalizeAccountIndex(profile.accountIndex));
+    }
+    if (elements.formAutoDeleteChat) {
+      elements.formAutoDeleteChat.checked = profile.autoDeleteChat !== false;
+    }
+    if (isGeminiWeb) {
+      formAccountEmail =
+        typeof profile.accountEmail === 'string' ? profile.accountEmail.trim() : '';
+      formAccountTier =
+        typeof profile.accountTier === 'string' ? profile.accountTier.trim() : '';
+      formModelLabel =
+        typeof profile.modelLabel === 'string' ? profile.modelLabel.trim() : '';
+      renderGeminiAccountDropdown(normalizeAccountIndex(profile.accountIndex));
+    }
 
+    updateProviderFormMode(providerType);
     formBaseUrlExpanded =
       requiresEditableBaseUrl(providerType) || (profile.baseUrl && profile.baseUrl !== preset.baseUrl);
     updateBaseUrlVisibility(providerType);
@@ -829,16 +1454,35 @@ function openProviderForm(profile = null) {
       elements.formReasoningLevel.value = profile.reasoningLevel || 'default';
     }
 
-    const availableModels = getCombinedModelsForProvider(providerType);
-    if (profile.model && availableModels.includes(profile.model)) {
+    const availableEntries = getCombinedModelEntries(providerType, profile.accountIndex);
+    if (profile.model && availableEntries.some((e) => e.id === profile.model)) {
       elements.formCustomModelInput.value = '';
-      renderFormModelOptions(providerType, { preferredValue: profile.model });
+      renderFormModelOptions(providerType, {
+        preferredValue: profile.model,
+        accountIndex: profile.accountIndex,
+      });
+    } else if (isGeminiWeb && (!profile.model || profile.model.toLowerCase() === 'auto') && availableEntries.length > 0) {
+      elements.formCustomModelInput.value = '';
+      renderFormModelOptions(providerType, {
+        preferredValue: availableEntries[0].id,
+        accountIndex: profile.accountIndex,
+      });
     } else {
       elements.formCustomModelInput.value = profile.model || '';
-      renderFormModelOptions(providerType, { preferredValue: preset.defaultModel });
+      renderFormModelOptions(providerType, {
+        preferredValue: preset.defaultModel,
+        accountIndex: profile.accountIndex,
+      });
     }
     setHint(elements.formFetchStatus, '');
     setHint(elements.formErrorHint, '');
+    renderSessionTestStatus('');
+    if (isGeminiWeb) {
+      void handleScanGeminiAccounts();
+      if (elements.formAccountSelect) {
+        elements.formAccountSelect.focus();
+      }
+    }
   } else {
     elements.formProviderType.value = 'gemini';
     elements.formInputPrice.value = '0';
@@ -849,24 +1493,159 @@ function openProviderForm(profile = null) {
   elements.providersListView.classList.add('hidden');
   elements.addProviderBtn.disabled = true;
   elements.providerForm.classList.remove('hidden');
-  elements.formApiKey.focus();
+  if (!isGeminiWebProviderType(elements.formProviderType.value)) {
+    elements.formApiKey.focus();
+  }
 }
 
 function closeProviderForm() {
   editingProfileId = null;
+  geminiAccountsScannedInForm = false;
+  formAccountEmail = '';
+  formAccountTier = '';
+  formModelLabel = '';
+  lastAutoSuggestedGeminiName = '';
   elements.providerForm.classList.add('hidden');
   elements.providersListView.classList.remove('hidden');
   elements.addProviderBtn.disabled = false;
   setHint(elements.formFetchStatus, '');
   setHint(elements.formErrorHint, '');
+  setHint(elements.geminiAccountScanStatus, '');
+  renderSessionTestStatus('');
+}
+
+async function handleCheckGeminiSession() {
+  const btn = elements.checkGeminiSessionBtn;
+  const accountIndex = normalizeAccountIndex(elements.formAccountIndex?.value);
+  if (elements.formAccountIndex) {
+    elements.formAccountIndex.value = String(accountIndex);
+  }
+  const prevLabel = btn ? btn.textContent : 'Check Google Session';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Checking…';
+  }
+  renderSessionTestStatus(`Проверка сессии (/u/${accountIndex})…`);
+  try {
+    const res = await sendBgMessage({
+      type: 'TEST_GEMINI_WEB_SESSION',
+      accountIndex,
+    });
+    if (res && res.ok) {
+      const checkedIdx = normalizeAccountIndex(res.accountIndex);
+      const detectedEmail = typeof res.email === 'string' ? res.email.trim() : '';
+      const planTier = typeof res.planTier === 'string' && res.planTier.trim() ? res.planTier.trim() : 'Unknown';
+      const models = Array.isArray(res.models) ? res.models : [];
+      const modelsCount = Number.isFinite(Number(res.modelsCount))
+        ? Number(res.modelsCount)
+        : models.filter((m) => m && m.id && m.id !== 'auto').length;
+
+      formAccountTier = planTier;
+      if (detectedEmail) {
+        formAccountEmail = detectedEmail;
+        maybeAutoSuggestGeminiName(detectedEmail);
+      }
+
+      const existingAcc = scannedGeminiAccounts.find((a) => a.accountIndex === checkedIdx);
+      if (existingAcc) {
+        existingAcc.planTier = planTier;
+        existingAcc.modelsCount = modelsCount;
+        if (detectedEmail) existingAcc.email = detectedEmail;
+      }
+      renderGeminiAccountDropdown(checkedIdx);
+
+      if (models.length > 0) {
+        await cacheGeminiWebModelsForAccount(checkedIdx, models);
+        const currentChoice =
+          elements.formCustomModelInput.value.trim() || elements.formModelSelect.value;
+        renderFormModelOptions('gemini_web', {
+          filter: '',
+          preferredValue: currentChoice,
+          accountIndex: checkedIdx,
+        });
+        if (
+          currentChoice &&
+          (getCombinedModelEntries('gemini_web', checkedIdx).some((e) => e.id === currentChoice) ||
+            currentChoice.toLowerCase() === 'auto')
+        ) {
+          elements.formCustomModelInput.value = '';
+          updateFormSelectedModelPreview();
+        }
+      } else {
+        void handleFormFetchModels();
+      }
+
+      const tierUpper = planTier.toUpperCase();
+      if (detectedEmail) {
+        renderSessionTestStatus(
+          `✓ Активна: ${detectedEmail} (/u/${checkedIdx}) • Подписка: ${tierUpper} • Моделей: ${modelsCount}`,
+          'success'
+        );
+      } else {
+        renderSessionTestStatus(
+          `✓ Сессия активна (/u/${checkedIdx}) • Подписка: ${tierUpper} • Моделей: ${modelsCount}`,
+          'success'
+        );
+      }
+    } else {
+      renderSessionTestStatus(
+        `${res?.error || `Нет активной сессии gemini.google.com (/u/${accountIndex}).`} `,
+        'error',
+        true
+      );
+    }
+  } catch (err) {
+    renderSessionTestStatus(`${err?.message || 'Ошибка проверки сессии.'} `, 'error', true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+    }
+  }
+}
+
+async function handleQuickConnectGeminiWeb() {
+  const btn = elements.quickConnectGeminiWebBtn;
+  if (btn) btn.disabled = true;
+  try {
+    const preset = PROVIDER_PRESETS.gemini_web || {};
+    const profilePayload = {
+      name: preset.name || 'Gemini Web (Browser Session)',
+      providerType: 'gemini_web',
+      baseUrl: preset.baseUrl || 'https://gemini.google.com',
+      apiKey: '',
+      model: preset.defaultModel || 'auto',
+      reasoningLevel: 'default',
+      supportsVision: true,
+      accountIndex: 0,
+      autoDeleteChat: true,
+      enabled: true,
+      pricing: { input: 0, output: 0 },
+    };
+    const res = await sendBgMessage({
+      type: 'UPSERT_PROFILE',
+      profile: profilePayload,
+    });
+    if (res && res.ok) {
+      showStatus('Browser Gemini connected!');
+    } else {
+      showStatus(res?.error || 'Failed to connect Browser Gemini', 'error');
+    }
+  } catch (err) {
+    showStatus(err?.message || 'Failed to connect Browser Gemini', 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function handleFormFetchModels() {
   const providerType = elements.formProviderType.value;
+  const isGeminiWeb = isGeminiWebProviderType(providerType);
   const apiKey = elements.formApiKey.value.trim();
   const baseUrl = elements.formBaseUrl.value.trim();
+  const accountIndex = normalizeAccountIndex(elements.formAccountIndex?.value);
 
-  if (!apiKey) {
+  if (!isGeminiWeb && !apiKey) {
     setHint(elements.formFetchStatus, 'Enter an API key first.', 'error');
     return;
   }
@@ -874,13 +1653,15 @@ async function handleFormFetchModels() {
   const prevLabel = elements.formFetchModelsBtn.textContent;
   elements.formFetchModelsBtn.disabled = true;
   elements.formFetchModelsBtn.textContent = 'Fetching…';
-  setHint(elements.formFetchStatus, 'Fetching models…');
+  setHint(
+    elements.formFetchStatus,
+    isGeminiWeb ? `Загрузка моделей (/u/${accountIndex})…` : 'Fetching models…'
+  );
 
   const res = await sendBgMessage({
     type: 'FETCH_PROVIDER_MODELS',
     providerType,
-    apiKey,
-    baseUrl,
+    ...(isGeminiWeb ? { accountIndex } : { apiKey, baseUrl }),
   });
 
   elements.formFetchModelsBtn.disabled = false;
@@ -892,6 +1673,61 @@ async function handleFormFetchModels() {
   }
 
   const models = Array.isArray(res.models) ? res.models : [];
+  if (isGeminiWeb) {
+    const resolvedIdx = normalizeAccountIndex(res.accountIndex ?? accountIndex);
+    const planTier = typeof res.planTier === 'string' && res.planTier.trim() ? res.planTier.trim() : 'Unknown';
+    const detectedEmail = typeof res.email === 'string' ? res.email.trim() : '';
+    const matchedCount =
+      res.debugInfo && Number.isFinite(Number(res.debugInfo.matchedCount))
+        ? Number(res.debugInfo.matchedCount)
+        : models.filter((m) => m && m.id && m.id !== 'auto').length;
+
+    formAccountTier = planTier;
+    if (detectedEmail) {
+      formAccountEmail = detectedEmail;
+      maybeAutoSuggestGeminiName(detectedEmail);
+    }
+    const existingAcc = scannedGeminiAccounts.find((a) => a.accountIndex === resolvedIdx);
+    if (existingAcc) {
+      existingAcc.planTier = planTier;
+      existingAcc.modelsCount = matchedCount;
+      if (detectedEmail) existingAcc.email = detectedEmail;
+    }
+    renderGeminiAccountDropdown(resolvedIdx);
+
+    await cacheGeminiWebModelsForAccount(resolvedIdx, models);
+
+    const currentChoice = elements.formCustomModelInput.value.trim() || elements.formModelSelect.value;
+    renderFormModelOptions('gemini_web', {
+      filter: '',
+      preferredValue: currentChoice,
+      accountIndex: resolvedIdx,
+    });
+    if (
+      currentChoice &&
+      (getCombinedModelEntries('gemini_web', resolvedIdx).some((e) => e.id === currentChoice) ||
+        currentChoice.toLowerCase() === 'auto')
+    ) {
+      elements.formCustomModelInput.value = '';
+      updateFormSelectedModelPreview();
+    }
+
+    if (matchedCount > 0) {
+      setHint(
+        elements.formFetchStatus,
+        `Загружено моделей: ${matchedCount} (${planTier.toUpperCase()})`,
+        'success'
+      );
+    } else {
+      setHint(
+        elements.formFetchStatus,
+        `Найдена только Auto — живые модели не обнаружены (${planTier.toUpperCase()})`,
+        'error'
+      );
+    }
+    return;
+  }
+
   fetchedModelsByProvider = {
     ...fetchedModelsByProvider,
     [providerType]: models,
@@ -911,20 +1747,52 @@ async function handleSaveProviderForm(event) {
   event.preventDefault();
 
   const providerType = elements.formProviderType.value;
+  const isGeminiWeb = isGeminiWebProviderType(providerType);
   const preset = PROVIDER_PRESETS[providerType] || PROVIDER_PRESETS.custom;
   const name = elements.formProviderName.value.trim() || preset.name;
-  const apiKey = elements.formApiKey.value.trim();
-  const baseUrl = elements.formBaseUrl.value.trim() || preset.baseUrl;
-  const model = getEffectiveFormModelId();
+  const apiKey = isGeminiWeb ? '' : elements.formApiKey.value.trim();
+  const baseUrl = isGeminiWeb
+    ? (preset.baseUrl || 'https://gemini.google.com')
+    : (elements.formBaseUrl.value.trim() || preset.baseUrl);
+  const modelSelection = getEffectiveFormModelSelection();
+  const model = modelSelection.id || (isGeminiWeb ? (preset.defaultModel || 'auto') : '');
+  const modelLabel = isGeminiWeb
+    ? model === 'auto'
+      ? 'Auto'
+      : modelSelection.name && modelSelection.name !== model
+        ? modelSelection.name
+        : modelSelection.label && modelSelection.label !== model
+          ? modelSelection.label
+          : formModelLabel && editingProfileId
+            ? formModelLabel
+            : ''
+    : '';
   const supportsVision = elements.formSupportsVision.checked;
-  const reasoningLevel = preset.supportsReasoning ? elements.formReasoningLevel.value : 'default';
+  const reasoningLevel =
+    !isGeminiWeb && preset.supportsReasoning ? elements.formReasoningLevel.value : 'default';
+  const accountIndex = normalizeAccountIndex(elements.formAccountIndex?.value);
+  const autoDeleteChat = elements.formAutoDeleteChat ? elements.formAutoDeleteChat.checked : true;
+  const matchedScannedAcc = isGeminiWeb
+    ? scannedGeminiAccounts.find((a) => a.accountIndex === accountIndex)
+    : null;
+  const rawAccountTier =
+    formAccountTier ||
+    (matchedScannedAcc && typeof matchedScannedAcc.planTier === 'string'
+      ? matchedScannedAcc.planTier.trim()
+      : '');
+  const accountTier =
+    rawAccountTier && rawAccountTier.toLowerCase() !== 'unknown' ? rawAccountTier : '';
 
-  const inputRaw = elements.formInputPrice.value.trim() || '0';
-  const outputRaw = elements.formOutputPrice.value.trim() || '0';
-  const inputRate = parseDecimalInput(inputRaw);
-  const outputRate = parseDecimalInput(outputRaw);
+  const inputRaw = isGeminiWeb ? '0' : (elements.formInputPrice.value.trim() || '0');
+  const outputRaw = isGeminiWeb ? '0' : (elements.formOutputPrice.value.trim() || '0');
+  const inputRate = isGeminiWeb ? 0 : parseDecimalInput(inputRaw);
+  const outputRate = isGeminiWeb ? 0 : parseDecimalInput(outputRaw);
 
-  if (requiresEditableBaseUrl(providerType) && (!baseUrl || !/^https?:\/\//i.test(baseUrl))) {
+  if (!isGeminiWeb && !apiKey) {
+    setHint(elements.formErrorHint, 'Enter an API key.', 'error');
+    return;
+  }
+  if (!isGeminiWeb && requiresEditableBaseUrl(providerType) && (!baseUrl || !/^https?:\/\//i.test(baseUrl))) {
     setHint(elements.formErrorHint, 'Enter a valid http(s) Base URL for custom provider.', 'error');
     return;
   }
@@ -955,6 +1823,15 @@ async function handleSaveProviderForm(event) {
         reasoningLevel,
         supportsVision,
         pricing: { input: inputRate, output: outputRate },
+        ...(isGeminiWeb
+          ? {
+              accountIndex,
+              accountEmail: formAccountEmail,
+              accountTier,
+              modelLabel,
+              autoDeleteChat,
+            }
+          : {}),
       };
     }
   } else {
@@ -974,6 +1851,15 @@ async function handleSaveProviderForm(event) {
       successCount: 0,
       errorCount: 0,
       pricing: { input: inputRate, output: outputRate },
+      ...(isGeminiWeb
+        ? {
+            accountIndex,
+            accountEmail: formAccountEmail,
+            accountTier,
+            modelLabel,
+            autoDeleteChat,
+          }
+        : {}),
     };
     list.push(newProfile);
     if (!nextActiveId) {
@@ -1654,6 +2540,69 @@ function bindEvents() {
 
   // Providers toolbar
   elements.addProviderBtn.addEventListener('click', () => openProviderForm(null));
+  if (elements.quickConnectGeminiWebBtn) {
+    elements.quickConnectGeminiWebBtn.addEventListener('click', handleQuickConnectGeminiWeb);
+  }
+  if (elements.checkGeminiSessionBtn) {
+    elements.checkGeminiSessionBtn.addEventListener('click', handleCheckGeminiSession);
+  }
+  if (elements.scanGeminiAccountsBtn) {
+    elements.scanGeminiAccountsBtn.addEventListener('click', handleScanGeminiAccounts);
+  }
+  if (elements.formAccountSelect) {
+    elements.formAccountSelect.addEventListener('change', () => {
+      const val = elements.formAccountSelect.value;
+      if (val === '') return;
+      const idx = normalizeAccountIndex(val);
+      if (elements.formAccountIndex) {
+        elements.formAccountIndex.value = String(idx);
+      }
+      const matched = scannedGeminiAccounts.find((a) => a.accountIndex === idx);
+      const email =
+        matched && typeof matched.email === 'string' && matched.email.includes('@')
+          ? matched.email.trim()
+          : '';
+      formAccountEmail = email;
+      formAccountTier =
+        matched && typeof matched.planTier === 'string' ? matched.planTier.trim() : '';
+      if (email) {
+        maybeAutoSuggestGeminiName(email);
+      }
+      if (isGeminiWebProviderType(elements.formProviderType.value)) {
+        renderFormModelOptions('gemini_web', {
+          filter: '',
+          preferredValue: elements.formModelSelect.value,
+          accountIndex: idx,
+        });
+        void handleFormFetchModels();
+      }
+    });
+  }
+  if (elements.formAccountIndex) {
+    const syncManualAccountIndex = () => {
+      const idx = normalizeAccountIndex(elements.formAccountIndex.value);
+      const matched = scannedGeminiAccounts.find((a) => a.accountIndex === idx);
+      formAccountEmail =
+        matched && typeof matched.email === 'string' && matched.email.includes('@')
+          ? matched.email.trim()
+          : '';
+      formAccountTier =
+        matched && typeof matched.planTier === 'string' ? matched.planTier.trim() : '';
+      renderGeminiAccountDropdown(idx);
+      if (formAccountEmail) {
+        maybeAutoSuggestGeminiName(formAccountEmail);
+      }
+      if (isGeminiWebProviderType(elements.formProviderType.value)) {
+        renderFormModelOptions('gemini_web', {
+          filter: '',
+          preferredValue: elements.formModelSelect.value,
+          accountIndex: idx,
+        });
+      }
+    };
+    elements.formAccountIndex.addEventListener('input', syncManualAccountIndex);
+    elements.formAccountIndex.addEventListener('change', syncManualAccountIndex);
+  }
   if (elements.lockAutoSwitchCb) {
     elements.lockAutoSwitchCb.addEventListener('change', async () => {
       const nextDisabled = elements.lockAutoSwitchCb.checked;

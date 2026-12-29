@@ -32,8 +32,13 @@ import {
 import {
   PROVIDER_PRESETS,
   callAnthropicCompatible,
+  callGeminiWeb,
   callProviderModel,
+  fetchGeminiWebModels,
   fetchModelsForProvider,
+  getGeminiWebSession,
+  listGeminiWebAccounts,
+  normalizeGeminiWebAccountIndex,
 } from './providers.js';
 
 const MAX_IMAGE_PARTS = 15;
@@ -315,16 +320,156 @@ export function redactSecrets(input, extraKeys = []) {
   return text;
 }
 
+const GEMINI_WEB_DNR_RULE_IDS = [91001, 91002, 91003];
+
+/**
+ * Check whether a profile uses the browser-session `gemini_web` protocol (which needs no API key).
+ *
+ * @param {Record<string, any> | null | undefined} profile
+ * @returns {boolean}
+ */
+function isGeminiWebProfile(profile) {
+  if (!profile || typeof profile !== 'object') {
+    return false;
+  }
+  if (profile.providerType === 'gemini_web' || profile.protocol === 'gemini_web') {
+    return true;
+  }
+  const preset = PROVIDER_PRESETS[profile.providerType];
+  return Boolean(preset && (preset.protocol === 'gemini_web' || preset.requiresApiKey === false));
+}
+
+/**
+ * Return true if a profile is enabled and ready to be called (either `gemini_web` or has a non-empty API key).
+ *
+ * @param {Record<string, any> | null | undefined} profile
+ * @returns {boolean}
+ */
+function isProfileConfigured(profile) {
+  if (!profile || typeof profile !== 'object' || profile.enabled === false) {
+    return false;
+  }
+  if (isGeminiWebProfile(profile)) {
+    return true;
+  }
+  return typeof profile.apiKey === 'string' && profile.apiKey.trim().length > 0;
+}
+
+/**
+ * Register lightweight declarativeNetRequest session rules scoped strictly to this extension
+ * so `gemini.google.com` and Google resumable image upload endpoints receive valid
+ * `Origin` / `Referer` headers instead of `chrome-extension://...`.
+ *
+ * Safe to call repeatedly; fails gracefully with a warning if `declarativeNetRequest`
+ * permission is not present.
+ *
+ * @returns {Promise<{ ok: boolean, reason?: string, error?: string }>}
+ */
+export async function ensureGeminiWebDnrRules() {
+  if (
+    typeof chrome === 'undefined' ||
+    !chrome.declarativeNetRequest ||
+    typeof chrome.declarativeNetRequest.updateSessionRules !== 'function'
+  ) {
+    console.warn(
+      '[YaKlass QA] chrome.declarativeNetRequest.updateSessionRules is unavailable. ' +
+        'Add "declarativeNetRequest" permission in manifest.json to enable Gemini Web (Browser Session) Origin/Referer headers.'
+    );
+    return { ok: false, reason: 'declarativeNetRequest_unavailable' };
+  }
+
+  const extId =
+    chrome.runtime && typeof chrome.runtime.id === 'string' ? chrome.runtime.id.trim() : '';
+  if (!extId) {
+    console.warn(
+      '[YaKlass QA] chrome.runtime.id is unavailable; skipping Gemini Web DNR session rules.'
+    );
+    return { ok: false, reason: 'runtime_id_unavailable' };
+  }
+
+  const requestHeaders = [
+    { header: 'Origin', operation: 'set', value: 'https://gemini.google.com' },
+    { header: 'Referer', operation: 'set', value: 'https://gemini.google.com/' },
+  ];
+
+  const rules = [
+    {
+      id: 91001,
+      priority: 1,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders,
+      },
+      condition: {
+        urlFilter: '||gemini.google.com/',
+        initiatorDomains: [extId],
+        resourceTypes: ['xmlhttprequest', 'other'],
+      },
+    },
+    {
+      id: 91002,
+      priority: 1,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders,
+      },
+      condition: {
+        urlFilter: '||push.clients6.google.com/',
+        initiatorDomains: [extId],
+        resourceTypes: ['xmlhttprequest', 'other'],
+      },
+    },
+    {
+      id: 91003,
+      priority: 1,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders,
+      },
+      condition: {
+        urlFilter: '||content-push.googleapis.com/',
+        initiatorDomains: [extId],
+        resourceTypes: ['xmlhttprequest', 'other'],
+      },
+    },
+  ];
+
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: GEMINI_WEB_DNR_RULE_IDS,
+      addRules: rules,
+    });
+    return { ok: true };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    console.warn('[YaKlass QA] Failed to update Gemini Web DNR session rules:', msg);
+    return { ok: false, error: msg };
+  }
+}
+
 /**
  * Format a concise, masked profile tag for diagnostic logs:
  * e.g. `Mistral [mistral-large-latest] (sk-...9fA)`.
  *
- * @param {{ name?: string, model?: string, apiKey?: string }} profile
+ * @param {{ name?: string, model?: string, apiKey?: string, providerType?: string, protocol?: string, accountIndex?: number }} profile
  * @returns {string}
  */
 function formatProfileLogTag(profile) {
   const name = profile && profile.name ? String(profile.name) : 'Provider';
   const model = profile && profile.model ? String(profile.model) : 'unknown';
+  if (isGeminiWebProfile(profile)) {
+    const idx = normalizeGeminiWebAccountIndex(profile.accountIndex, profile.baseUrl);
+    const email = typeof profile.accountEmail === 'string' ? profile.accountEmail.trim() : '';
+    const tier = typeof profile.accountTier === 'string' ? profile.accountTier.trim() : '';
+    const modelDisplay =
+      typeof profile.modelLabel === 'string' && profile.modelLabel.trim()
+        ? profile.modelLabel.trim()
+        : model;
+    const tierSuffix = tier ? `, ${tier}` : '';
+    return email
+      ? `${name} [${modelDisplay}] (${email} /u/${idx}${tierSuffix})`
+      : `${name} [${modelDisplay}] (/u/${idx}${tierSuffix})`;
+  }
   const masked = profile && profile.apiKey ? maskApiKey(profile.apiKey) : '';
   return masked ? `${name} [${model}] (${masked})` : `${name} [${model}]`;
 }
@@ -442,9 +587,15 @@ export function clearLogs() {
  */
 export function normalizeProfile(raw, index = 0, now = Date.now()) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const rawType = typeof src.providerType === 'string' ? src.providerType.trim() : 'gemini';
+  const rawType =
+    typeof src.providerType === 'string' && src.providerType.trim()
+      ? src.providerType.trim()
+      : src.protocol === 'gemini_web'
+        ? 'gemini_web'
+        : 'gemini';
   const providerType = Object.prototype.hasOwnProperty.call(PROVIDER_PRESETS, rawType) ? rawType : 'gemini';
   const preset = PROVIDER_PRESETS[providerType];
+  const isGeminiWeb = providerType === 'gemini_web' || preset.protocol === 'gemini_web';
 
   const id =
     typeof src.id === 'string' && src.id.trim() ? src.id.trim() : `prof_${index + 1}`;
@@ -455,6 +606,12 @@ export function normalizeProfile(raw, index = 0, now = Date.now()) {
   const apiKey = typeof src.apiKey === 'string' ? src.apiKey.trim() : '';
   const model =
     typeof src.model === 'string' && src.model.trim() ? src.model.trim() : preset.defaultModel;
+
+  const accountIndex = normalizeGeminiWebAccountIndex(src.accountIndex, baseUrl);
+  const accountEmail = typeof src.accountEmail === 'string' ? src.accountEmail.trim() : '';
+  const accountTier = typeof src.accountTier === 'string' ? src.accountTier.trim() : '';
+  const modelLabel = typeof src.modelLabel === 'string' ? src.modelLabel.trim() : '';
+  const autoDeleteChat = src.autoDeleteChat !== false;
 
   const rawReasoning =
     typeof src.reasoningLevel === 'string' ? src.reasoningLevel.trim().toLowerCase() : '';
@@ -508,6 +665,11 @@ export function normalizeProfile(raw, index = 0, now = Date.now()) {
       input: inputRate !== null ? inputRate : 0,
       output: outputRate !== null ? outputRate : 0,
     },
+    ...(isGeminiWeb || src.accountIndex !== undefined ? { accountIndex } : {}),
+    ...(isGeminiWeb || src.accountEmail !== undefined ? { accountEmail } : {}),
+    ...(isGeminiWeb || src.accountTier !== undefined ? { accountTier } : {}),
+    ...(isGeminiWeb || src.modelLabel !== undefined ? { modelLabel } : {}),
+    ...(isGeminiWeb || src.autoDeleteChat !== undefined ? { autoDeleteChat } : {}),
   };
 }
 
@@ -549,26 +711,60 @@ function normalizeProfilesStore(rawStore, now = Date.now()) {
   });
 
   const disableAutoSwitch = src.disableAutoSwitch === true;
+  const defaultSeeded = src.defaultSeeded === true;
   const rawActiveId = typeof src.activeProfileId === 'string' ? src.activeProfileId.trim() : '';
   let activeProfileId = '';
   if (rawActiveId && profiles.some((p) => p.id === rawActiveId && p.enabled !== false)) {
     activeProfileId = rawActiveId;
   } else {
     const firstUsable =
-      profiles.find((p) => p.enabled !== false && p.apiKey.length > 0) ||
+      profiles.find((p) => isProfileConfigured(p)) ||
       profiles.find((p) => p.enabled !== false);
     activeProfileId = firstUsable ? firstUsable.id : '';
   }
 
-  return { profiles, activeProfileId, disableAutoSwitch, expiredAnyCooldown };
+  return { profiles, activeProfileId, disableAutoSwitch, defaultSeeded, expiredAnyCooldown };
+}
+
+const DEFAULT_GEMINI_WEB_PROFILE_ID = 'default_gemini_web_u0';
+
+/**
+ * Build the zero-config default Gemini Web (/u/0) profile seeded on first install.
+ *
+ * @returns {Record<string, any>}
+ */
+function buildDefaultGeminiWebProfile() {
+  return {
+    id: DEFAULT_GEMINI_WEB_PROFILE_ID,
+    name: 'Gemini Web',
+    providerType: 'gemini_web',
+    protocol: 'gemini_web',
+    baseUrl: 'https://gemini.google.com',
+    apiKey: '',
+    accountIndex: 0,
+    accountEmail: '',
+    accountTier: '',
+    model: 'auto',
+    modelLabel: 'Авто',
+    reasoningLevel: 'default',
+    supportsVision: true,
+    autoDeleteChat: true,
+    enabled: true,
+    pricing: { input: 0, output: 0 },
+    status: 'idle',
+    cooldownUntil: 0,
+    lastError: '',
+    successCount: 0,
+    errorCount: 0,
+  };
 }
 
 /**
- * Build an initial `qaProfiles` store by migrating existing `qaSettings` and `qaCustomPricing`
- * (or creating a clean default Gemini profile on fresh installs).
+ * Build an initial `qaProfiles` store by migrating existing `qaSettings` (when it contains an API key)
+ * or seeding the zero-config default Gemini Web (/u/0) profile on fresh installs.
  *
  * @param {Record<string, unknown>} stored
- * @returns {{ store: { profiles: Array<Record<string, any>>, activeProfileId: string }, migratedLegacy: boolean }}
+ * @returns {{ store: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean, defaultSeeded: boolean }, migratedLegacy: boolean, seededDefault: boolean }}
  */
 function buildMigratedProfilesStore(stored) {
   const hasLegacySettings = Boolean(
@@ -579,63 +775,128 @@ function buildMigratedProfilesStore(stored) {
       ? stored[STORAGE_KEYS.CUSTOM_PRICING]
       : null;
 
-  const geminiPreset = PROVIDER_PRESETS.gemini;
-  let apiKey = '';
-  let model = geminiPreset.defaultModel;
-  let reasoningLevel = DEFAULT_SETTINGS.reasoningLevel;
-  let pricing = { input: 0, output: 0 };
-
   if (hasLegacySettings) {
     const legacy = normalizeSettings(stored[STORAGE_KEYS.SETTINGS]);
-    apiKey = legacy.apiKey;
-    model = getActiveModelId(legacy) || geminiPreset.defaultModel;
-    reasoningLevel = legacy.reasoningLevel;
-
-    const effectivePricing = getEffectiveModelPricing(model, customPricing);
-    if (effectivePricing) {
-      pricing = {
-        input: effectivePricing.input,
-        output: effectivePricing.output,
+    if (legacy.apiKey) {
+      const geminiPreset = PROVIDER_PRESETS.gemini;
+      const model = getActiveModelId(legacy) || geminiPreset.defaultModel;
+      let pricing = { input: 0, output: 0 };
+      const effectivePricing = getEffectiveModelPricing(model, customPricing);
+      if (effectivePricing) {
+        pricing = {
+          input: effectivePricing.input,
+          output: effectivePricing.output,
+        };
+      }
+      const firstProfile = normalizeProfile(
+        {
+          id: 'prof_1',
+          name: geminiPreset.name,
+          providerType: 'gemini',
+          baseUrl: geminiPreset.baseUrl,
+          apiKey: legacy.apiKey,
+          model,
+          reasoningLevel: legacy.reasoningLevel,
+          supportsVision: geminiPreset.supportsVisionDefault,
+          enabled: true,
+          status: 'idle',
+          cooldownUntil: 0,
+          lastError: '',
+          successCount: 0,
+          errorCount: 0,
+          pricing,
+        },
+        0
+      );
+      return {
+        store: {
+          profiles: [firstProfile],
+          activeProfileId: firstProfile.id,
+          disableAutoSwitch: false,
+          defaultSeeded: true,
+        },
+        migratedLegacy: true,
+        seededDefault: false,
       };
     }
   }
 
-  const firstProfile = normalizeProfile(
-    {
-      id: 'prof_1',
-      name: geminiPreset.name,
-      providerType: 'gemini',
-      baseUrl: geminiPreset.baseUrl,
-      apiKey,
-      model,
-      reasoningLevel,
-      supportsVision: geminiPreset.supportsVisionDefault,
-      enabled: true,
-      status: 'idle',
-      cooldownUntil: 0,
-      lastError: '',
-      successCount: 0,
-      errorCount: 0,
-      pricing,
-    },
-    0
-  );
-
+  const defaultProfile = buildDefaultGeminiWebProfile();
   return {
     store: {
-      profiles: [firstProfile],
-      activeProfileId: firstProfile.id,
+      profiles: [defaultProfile],
+      activeProfileId: DEFAULT_GEMINI_WEB_PROFILE_ID,
       disableAutoSwitch: false,
+      defaultSeeded: true,
     },
-    migratedLegacy: hasLegacySettings && Boolean(apiKey),
+    migratedLegacy: false,
+    seededDefault: true,
   };
 }
 
 /**
- * Atomically load `qaProfiles` from `chrome.storage.local`, performing automatic one-time
- * migration from legacy `qaSettings` + `qaCustomPricing` when `qaProfiles` does not exist yet.
+ * Ensure the zero-config default Gemini Web (/u/0) profile is seeded on first install.
+ * - Never overwrites existing user profiles.
+ * - Never re-creates the default profile if `defaultSeeded === true` and the user deleted all profiles.
+ * - Marks `defaultSeeded = true` on upgrade when existing profiles are already present.
  *
- * @returns {Promise<{ profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean }>}
+ * @returns {Promise<{ profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean, defaultSeeded: boolean }>}
+ */
+export function ensureDefaultProfilesInitialized() {
+  return ensureProfilesLoaded();
+}
+
+/**
+ * Silently populate empty `accountEmail` / `accountTier` fields on matching Gemini Web profile(s)
+ * after a live session fetch, test, or successful generation.
+ *
+ * @param {number} accountIndex
+ * @param {string} email
+ * @param {string} planTier
+ * @param {string} [targetProfileId]
+ * @returns {Promise<void>}
+ */
+async function hydrateGeminiWebProfileMetadata(accountIndex, email, planTier, targetProfileId = '') {
+  const cleanEmail = typeof email === 'string' ? email.trim() : '';
+  const cleanTier =
+    typeof planTier === 'string' && planTier.trim() && planTier.trim().toLowerCase() !== 'unknown'
+      ? planTier.trim()
+      : '';
+  if (!cleanEmail && !cleanTier) {
+    return;
+  }
+
+  const idx = normalizeGeminiWebAccountIndex(accountIndex);
+  await mutateProfilesStore((store) => {
+    let changed = false;
+    for (const item of store.profiles) {
+      if (!isGeminiWebProfile(item)) continue;
+      const matchesTarget = targetProfileId
+        ? item.id === targetProfileId
+        : normalizeGeminiWebAccountIndex(item.accountIndex, item.baseUrl) === idx;
+      if (!matchesTarget) continue;
+
+      if (cleanEmail && !item.accountEmail) {
+        item.accountEmail = cleanEmail;
+        changed = true;
+      }
+      if (cleanTier && !item.accountTier) {
+        item.accountTier = cleanTier;
+        changed = true;
+      }
+      if (changed && item.model === 'auto' && !item.modelLabel) {
+        item.modelLabel = 'Авто';
+      }
+    }
+    return { changed };
+  });
+}
+
+/**
+ * Atomically load `qaProfiles` from `chrome.storage.local`, seeding the default Gemini Web (/u/0)
+ * profile on first install or migrating legacy `qaSettings` when it contains an API key.
+ *
+ * @returns {Promise<{ profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean, defaultSeeded: boolean }>}
  */
 export function ensureProfilesLoaded() {
   const runLoad = async () => {
@@ -649,9 +910,12 @@ export function ensureProfilesLoaded() {
     const rawProfiles = stored[STORAGE_KEYS.PROFILES];
     const hasProfilesStore =
       rawProfiles && typeof rawProfiles === 'object' && Array.isArray(rawProfiles.profiles);
+    const shouldSeedInitial =
+      !hasProfilesStore ||
+      (!rawProfiles.defaultSeeded && rawProfiles.profiles.length === 0);
 
-    if (!hasProfilesStore) {
-      const { store, migratedLegacy } = buildMigratedProfilesStore(stored);
+    if (shouldSeedInitial) {
+      const { store, migratedLegacy, seededDefault } = buildMigratedProfilesStore(stored);
       await chrome.storage.local.set({ [STORAGE_KEYS.PROFILES]: store });
       if (migratedLegacy) {
         const first = store.profiles[0];
@@ -659,17 +923,24 @@ export function ensureProfilesLoaded() {
           'info',
           `Migrated legacy Gemini settings into ${formatProfileLogTag(first)}.`
         );
+      } else if (seededDefault) {
+        void appendLog(
+          'info',
+          'Создан профиль по умолчанию: Gemini Web (/u/0, Авто)'
+        );
       }
       return store;
     }
 
     const { profiles, activeProfileId, disableAutoSwitch, expiredAnyCooldown } =
       normalizeProfilesStore(rawProfiles);
-    const normalizedStore = { profiles, activeProfileId, disableAutoSwitch };
+    const defaultSeeded = true;
+    const normalizedStore = { profiles, activeProfileId, disableAutoSwitch, defaultSeeded };
     if (
       expiredAnyCooldown ||
       rawProfiles.activeProfileId !== activeProfileId ||
-      rawProfiles.disableAutoSwitch !== disableAutoSwitch
+      rawProfiles.disableAutoSwitch !== disableAutoSwitch ||
+      rawProfiles.defaultSeeded !== true
     ) {
       await chrome.storage.local.set({ [STORAGE_KEYS.PROFILES]: normalizedStore });
     }
@@ -683,11 +954,11 @@ export function ensureProfilesLoaded() {
 
 /**
  * Atomically read-modify-write `qaProfiles` in `chrome.storage.local`.
- * Ensures one-time migration has occurred before applying `mutator(store)`.
+ * Ensures one-time initialization/migration has occurred before applying `mutator(store)`.
  *
  * @template T
- * @param {(store: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean }) => { changed?: boolean, value?: T } | void} mutator
- * @returns {Promise<{ store: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean }, value: T | undefined }>}
+ * @param {(store: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean, defaultSeeded: boolean }) => { changed?: boolean, value?: T } | void} mutator
+ * @returns {Promise<{ store: { profiles: Array<Record<string, any>>, activeProfileId: string, disableAutoSwitch: boolean, defaultSeeded: boolean }, value: T | undefined }>}
  */
 function mutateProfilesStore(mutator) {
   const runMutate = async () => {
@@ -701,24 +972,35 @@ function mutateProfilesStore(mutator) {
     const rawProfiles = stored[STORAGE_KEYS.PROFILES];
     const hasProfilesStore =
       rawProfiles && typeof rawProfiles === 'object' && Array.isArray(rawProfiles.profiles);
+    const shouldSeedInitial =
+      !hasProfilesStore ||
+      (!rawProfiles.defaultSeeded && rawProfiles.profiles.length === 0);
 
     let store;
     let mustPersist = false;
-    if (!hasProfilesStore) {
+    if (shouldSeedInitial) {
       const migrated = buildMigratedProfilesStore(stored);
       store = migrated.store;
       mustPersist = true;
+      if (migrated.seededDefault) {
+        void appendLog(
+          'info',
+          'Создан профиль по умолчанию: Gemini Web (/u/0, Авто)'
+        );
+      }
     } else {
       const normalized = normalizeProfilesStore(rawProfiles);
       store = {
         profiles: normalized.profiles,
         activeProfileId: normalized.activeProfileId,
         disableAutoSwitch: normalized.disableAutoSwitch,
+        defaultSeeded: true,
       };
       if (
         normalized.expiredAnyCooldown ||
         rawProfiles.activeProfileId !== normalized.activeProfileId ||
-        rawProfiles.disableAutoSwitch !== normalized.disableAutoSwitch
+        rawProfiles.disableAutoSwitch !== normalized.disableAutoSwitch ||
+        rawProfiles.defaultSeeded !== true
       ) {
         mustPersist = true;
       }
@@ -781,7 +1063,8 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onInstalle
       }
 
       await chrome.storage.local.set(initialWrite);
-      await ensureProfilesLoaded();
+      await ensureDefaultProfilesInitialized();
+      await ensureGeminiWebDnrRules();
     } catch (err) {
       console.error('[YaKlass QA] Failed to initialize default storage on install:', err);
     }
@@ -790,10 +1073,21 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onInstalle
 
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
-    ensureProfilesLoaded().catch((err) => {
+    ensureDefaultProfilesInitialized().catch((err) => {
       console.error('[YaKlass QA] Failed to load profiles on startup:', err);
     });
+    ensureGeminiWebDnrRules().catch((err) => {
+      console.warn('[YaKlass QA] Failed to register Gemini Web DNR rules on startup:', err);
+    });
   });
+}
+
+if (
+  typeof chrome !== 'undefined' &&
+  chrome.declarativeNetRequest &&
+  typeof chrome.declarativeNetRequest.updateSessionRules === 'function'
+) {
+  ensureGeminiWebDnrRules().catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -1675,9 +1969,11 @@ export function updateBudgetAfterRequest(
   model,
   usageMetadata,
   customPricing = undefined,
-  profilePricing = null
+  profilePricing = null,
+  options = {}
 ) {
-  const totalTokens = computeTotalTokens(usageMetadata);
+  const isZeroCost = Boolean(options && options.isZeroCost);
+  const totalTokens = isZeroCost ? 0 : computeTotalTokens(usageMetadata);
 
   const runUpdate = async () => {
     const keysToFetch =
@@ -1688,14 +1984,18 @@ export function updateBudgetAfterRequest(
     const effectiveCustomPricing =
       customPricing === undefined ? stored[STORAGE_KEYS.CUSTOM_PRICING] : customPricing;
 
-    const cost = calculateProfileRequestCost(
-      model,
-      usageMetadata,
-      profilePricing,
-      effectiveCustomPricing
-    );
-    const unknownPricing =
-      getEffectiveProfilePricing(model, profilePricing, effectiveCustomPricing) === null;
+    const rawCost = isZeroCost
+      ? 0
+      : calculateProfileRequestCost(
+          model,
+          usageMetadata,
+          profilePricing,
+          effectiveCustomPricing
+        );
+    const cost = Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : 0;
+    const unknownPricing = isZeroCost
+      ? false
+      : getEffectiveProfilePricing(model, profilePricing, effectiveCustomPricing) === null;
     const current = normalizeBudgetRecord(stored[STORAGE_KEYS.BUDGET]);
 
     const nextRemaining = Math.max(0, current.remaining - cost);
@@ -1737,7 +2037,8 @@ export function updateBudgetAfterRequest(
 // ---------------------------------------------------------------------------
 
 /**
- * Return enabled profiles that have a non-empty API key, preserving `profiles` order.
+ * Return enabled profiles that are ready to run (either `gemini_web` browser session or a non-empty API key),
+ * preserving `profiles` order.
  *
  * @param {Array<Record<string, any>>} profiles
  * @returns {Array<Record<string, any>>}
@@ -1746,9 +2047,7 @@ function getEnabledConfiguredProfiles(profiles) {
   if (!Array.isArray(profiles)) {
     return [];
   }
-  return profiles.filter(
-    (p) => p && p.enabled !== false && typeof p.apiKey === 'string' && p.apiKey.trim().length > 0
-  );
+  return profiles.filter((p) => isProfileConfigured(p));
 }
 
 /**
@@ -2064,7 +2363,7 @@ export async function handleRunAnalysis(payload, context = {}) {
         enabledAny[0] ||
         null;
 
-      if (!lockedProfile || typeof lockedProfile.apiKey !== 'string' || !lockedProfile.apiKey.trim()) {
+      if (!lockedProfile || !isProfileConfigured(lockedProfile)) {
         const missingKeyMsg = lockedProfile
           ? `🔒 Auto-Switch отключён: у активного провайдера "${lockedProfile.name}" не указан API-ключ.`
           : 'Все API-провайдеры отключены. Включите хотя бы один в настройках.';
@@ -2307,7 +2606,15 @@ export async function handleRunAnalysis(payload, context = {}) {
       let callResult;
       try {
         const profilePreset = PROVIDER_PRESETS[p.providerType];
-        if (profilePreset && profilePreset.protocol === 'anthropic') {
+        if (isGeminiWebProfile(p) || (profilePreset && profilePreset.protocol === 'gemini_web')) {
+          await ensureGeminiWebDnrRules();
+          callResult = await callGeminiWeb(p, {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            userPromptText,
+            images: sendImages ? resolvedImages : [],
+            responseSchema: RESPONSE_SCHEMA,
+          });
+        } else if (profilePreset && profilePreset.protocol === 'anthropic') {
           callResult = await callAnthropicCompatible(p, {
             systemInstruction: SYSTEM_INSTRUCTION,
             userPromptText,
@@ -2335,10 +2642,30 @@ export async function handleRunAnalysis(payload, context = {}) {
         };
       }
 
+      if (callResult && callResult.warning) {
+        await appendLog('warn', String(callResult.warning), `Profile: ${profileTag}`);
+      }
+
+      if (callResult && callResult.chatCleanup && callResult.chatCleanup.attempted) {
+        if (callResult.chatCleanup.ok) {
+          await appendLog(
+            'info',
+            'Gemini Web: temporary chat cleaned up',
+            callResult.chatCleanup.chatId ? `chatId: ${callResult.chatCleanup.chatId}` : ''
+          );
+        } else {
+          await appendLog(
+            'info',
+            'Gemini Web: temporary chat cleanup did not complete (task unaffected)',
+            callResult.chatCleanup.error || ''
+          );
+        }
+      }
+
       if (callResult && callResult.ok) {
         const parsedData = normalizeAnalysisPayload(callResult.parsedJson);
 
-        // Persist working provider state and promote it to activeProfileId
+        // Persist working provider state, hydrate Gemini Web metadata if empty, and promote to activeProfileId
         const { store: updatedStore } = await mutateProfilesStore((store) => {
           const target = store.profiles.find((item) => item.id === p.id);
           if (target) {
@@ -2346,21 +2673,48 @@ export async function handleRunAnalysis(payload, context = {}) {
             target.cooldownUntil = 0;
             target.lastError = '';
             target.successCount = (target.successCount || 0) + 1;
+            if (isGeminiWebProfile(target)) {
+              const resEmail =
+                typeof callResult.accountEmail === 'string' ? callResult.accountEmail.trim() : '';
+              const resTier =
+                typeof callResult.accountTier === 'string' &&
+                callResult.accountTier.trim().toLowerCase() !== 'unknown'
+                  ? callResult.accountTier.trim()
+                  : '';
+              if (resEmail && !target.accountEmail) {
+                target.accountEmail = resEmail;
+              }
+              if (resTier && !target.accountTier) {
+                target.accountTier = resTier;
+              }
+              if (target.model === 'auto' && !target.modelLabel) {
+                target.modelLabel = 'Авто';
+              }
+            }
           }
           store.activeProfileId = p.id;
           return { changed: true };
         });
 
+        const zeroCostProvider = isGeminiWebProfile(p);
         const usage = await updateBudgetAfterRequest(
           p.model,
-          callResult.usageMetadata,
+          zeroCostProvider
+            ? { promptTokenCount: 0, candidatesTokenCount: 0, thoughtsTokenCount: 0, totalTokenCount: 0 }
+            : callResult.usageMetadata,
           undefined,
-          p.pricing
+          zeroCostProvider ? { input: 0, output: 0 } : p.pricing,
+          { isZeroCost: zeroCostProvider }
         );
+
+        const displayModel =
+          zeroCostProvider && typeof p.modelLabel === 'string' && p.modelLabel.trim()
+            ? p.modelLabel.trim()
+            : p.model;
 
         await appendLog(
           'success',
-          `Solved via ${p.name} (${p.model}) • ${usage.totalTokens} tok • $${formatCostForLog(usage.cost)}`,
+          `Solved via ${p.name} (${displayModel}) • ${usage.totalTokens} tok • $${formatCostForLog(usage.cost)}`,
           `Profile: ${profileTag}`
         );
 
@@ -2372,7 +2726,7 @@ export async function handleRunAnalysis(payload, context = {}) {
           url: taskUrl,
           ok: true,
           providerName: p.name,
-          model: p.model,
+          model: displayModel,
           explanation: parsedData.explanation,
           answers: parsedData.answers,
           dragActions: parsedData.dragActions,
@@ -2779,9 +3133,72 @@ export async function handleNextActiveProfile() {
  * @param {string} [baseUrl]
  * @returns {Promise<{ ok: true, models: string[] } | { ok: false, error: string }>}
  */
-export async function handleFetchProviderModels(providerType, apiKey, baseUrl = '') {
-  rememberApiKey(apiKey);
+export async function handleFetchProviderModels(
+  providerType,
+  apiKey,
+  baseUrl = '',
+  accountIndex = 0,
+  protocol = ''
+) {
   const preset = PROVIDER_PRESETS[providerType];
+  const isGeminiWeb =
+    providerType === 'gemini_web' ||
+    protocol === 'gemini_web' ||
+    Boolean(preset && preset.protocol === 'gemini_web');
+
+  if (isGeminiWeb) {
+    const idx = normalizeGeminiWebAccountIndex(accountIndex, baseUrl);
+    await ensureGeminiWebDnrRules();
+    const res = await fetchGeminiWebModels(idx, true);
+    if (!res.ok) {
+      const safeError = redactSecrets(res.error);
+      await appendLog(
+        'error',
+        `Gemini Web (/u/${idx}): failed to fetch models: ${safeError}`,
+        safeError
+      );
+      return { ok: false, error: safeError };
+    }
+
+    const models = Array.isArray(res.models) ? res.models : [];
+    const tier = res.planTier || 'Unknown';
+    const matchedCount =
+      res.debugInfo && Number.isFinite(Number(res.debugInfo.matchedCount))
+        ? Number(res.debugInfo.matchedCount)
+        : models.filter((m) => m && m.id && m.id !== 'auto').length;
+
+    if (matchedCount === 0) {
+      await appendLog(
+        'warn',
+        `Gemini Web (/u/${res.accountIndex}, ${tier}): only Auto fallback (0 otAQ7b models returned)`,
+        `source: ${res.debugInfo && res.debugInfo.source ? res.debugInfo.source : 'fallback'}, matchedCount: 0`
+      );
+    } else {
+      const modelSummary = models
+        .filter((m) => m && m.id !== 'auto')
+        .map((m) => `${m.label || m.name} [${m.id}]`)
+        .join('\n');
+      await appendLog(
+        'info',
+        `Gemini Web (/u/${res.accountIndex}, ${tier}): fetched ${matchedCount} models via otAQ7b`,
+        modelSummary
+      );
+    }
+
+    await hydrateGeminiWebProfileMetadata(res.accountIndex, res.email || '', tier);
+
+    return {
+      ok: true,
+      models,
+      planTier: tier,
+      email: res.email || '',
+      accountIndex: res.accountIndex,
+      rawProFlag: Boolean(res.rawProFlag),
+      debugInfo: res.debugInfo || { source: 'otAQ7b', matchedCount },
+    };
+  }
+
+  rememberApiKey(apiKey);
   const providerName = preset ? preset.name : String(providerType || 'Provider');
   const keyTag = apiKey ? ` (${maskApiKey(apiKey)})` : '';
 
@@ -2870,9 +3287,119 @@ function generateUniqueProfileId(profiles) {
 }
 
 /**
+ * Verify that an active logged-in `gemini.google.com` session exists for `/u/${accountIndex}`.
+ *
+ * @param {number | string} [accountIndex=0]
+ * @returns {Promise<{ ok: true, accountIndex: number, email: string, bl: string } | { ok: false, error: string }>}
+ */
+export async function handleTestGeminiWebSession(accountIndex = 0) {
+  const idx = normalizeGeminiWebAccountIndex(accountIndex);
+  await ensureGeminiWebDnrRules();
+  try {
+    const session = await getGeminiWebSession(idx, true);
+    const email = typeof session.email === 'string' ? session.email.trim() : '';
+    const planTier = session.planTier || 'Unknown';
+    const models = Array.isArray(session.models) ? session.models : [];
+    const debugInfo = session.debugInfo || { source: 'otAQ7b', matchedCount: 0 };
+    const modelsCount = Number.isFinite(Number(debugInfo.matchedCount))
+      ? Number(debugInfo.matchedCount)
+      : models.filter((m) => m && m.id && m.id !== 'auto').length;
+    await appendLog(
+      'success',
+      email
+        ? `Gemini Web session verified: ${email} (/u/${session.accountIndex}, ${planTier}, ${modelsCount} models)`
+        : `Gemini Web session verified (/u/${session.accountIndex}, ${planTier}, ${modelsCount} models)`,
+      session.bl ? `bl: ${session.bl}` : ''
+    );
+    if (modelsCount === 0) {
+      await appendLog(
+        'warn',
+        `Gemini Web (/u/${session.accountIndex}, ${planTier}): no otAQ7b model IDs returned during session check`,
+        `source: ${debugInfo.source || 'fallback'}, matchedCount: 0`
+      );
+    }
+    await hydrateGeminiWebProfileMetadata(session.accountIndex, email, planTier);
+    return {
+      ok: true,
+      accountIndex: session.accountIndex,
+      email,
+      planTier,
+      modelsCount,
+      models,
+      rawProFlag: Boolean(session.rawProFlag),
+      debugInfo,
+      bl: session.bl || '',
+    };
+  } catch (err) {
+    const errorMsg = redactSecrets(
+      err && err.message
+        ? err.message
+        : `Нет активной сессии gemini.google.com (/u/${idx}). Откройте gemini.google.com в браузере, войдите в Google-аккаунт (при необходимости включите VPN) и повторите — либо добавьте свой API-ключ в настройках ⚙.`
+    );
+    await appendLog('warn', `Gemini Web session test failed (/u/${idx}): ${errorMsg}`);
+    return {
+      ok: false,
+      error: errorMsg,
+    };
+  }
+}
+
+/**
+ * Scan logged-in Google/Gemini accounts in the current browser session.
+ *
+ * @param {number} [maxSlots=8]
+ * @returns {Promise<{ ok: true, accounts: Array<{ accountIndex: number, email: string, planTier: string, modelsCount: number, models?: Array<any>, ready: boolean }> } | { ok: false, error: string, accounts: Array<never> }>}
+ */
+export async function handleListGeminiWebAccounts(maxSlots = 8) {
+  await ensureGeminiWebDnrRules();
+  try {
+    const result = await listGeminiWebAccounts(maxSlots);
+    if (result && result.ok) {
+      const accounts = Array.isArray(result.accounts) ? result.accounts : [];
+      await appendLog(
+        'info',
+        `Scanned Gemini Web accounts: found ${accounts.length} active slot(s)`,
+        accounts
+          .map(
+            (a) =>
+              `/u/${a.accountIndex}: ${a.email} [${a.planTier || 'Free'}] (${
+                Number.isFinite(Number(a.modelsCount)) ? Number(a.modelsCount) : 0
+              } models)`
+          )
+          .join('\n')
+      );
+      return {
+        ok: true,
+        accounts,
+      };
+    }
+    const errorMsg = redactSecrets(
+      (result && result.error) ||
+        'Нет активной сессии gemini.google.com. Откройте gemini.google.com в браузере, войдите в Google-аккаунт и повторите.'
+    );
+    await appendLog('warn', `Gemini Web account scan failed: ${errorMsg}`);
+    return {
+      ok: false,
+      error: errorMsg,
+      accounts: [],
+    };
+  } catch (err) {
+    const errorMsg = redactSecrets(
+      err && err.message ? err.message : 'Не удалось просканировать аккаунты Google.'
+    );
+    await appendLog('warn', `Gemini Web account scan error: ${errorMsg}`);
+    return {
+      ok: false,
+      error: errorMsg,
+      accounts: [],
+    };
+  }
+}
+
+/**
  * Create or update a provider profile atomically in `qaProfiles`.
  * Preserves runtime stats (`status`, `cooldownUntil`, `lastError`, `successCount`, `errorCount`)
- * on updates unless `apiKey`, `model`, or `baseUrl` changed.
+ * on updates unless `apiKey`, `model`, `baseUrl`, or `accountIndex` changed.
  *
  * @param {Record<string, unknown> | null | undefined} rawProfile
  * @returns {Promise<{ ok: true, qaProfiles: { profiles: Array<Record<string, any>>, activeProfileId: string } } | { ok: false, error: string }>}
@@ -2884,25 +3411,48 @@ export async function handleUpsertProfile(rawProfile) {
 
   const rawApiKey = typeof rawProfile.apiKey === 'string' ? rawProfile.apiKey.trim() : '';
   const rawModel = typeof rawProfile.model === 'string' ? rawProfile.model.trim() : '';
-
-  if (!rawApiKey) {
-    return { ok: false, error: 'API key is required.' };
-  }
-  if (!rawModel) {
-    return { ok: false, error: 'Model ID is required.' };
-  }
-
   const rawId = typeof rawProfile.id === 'string' ? rawProfile.id.trim() : '';
+  const hasField = (key) => Object.prototype.hasOwnProperty.call(rawProfile, key);
+
   let action = 'added';
   let savedProfile = null;
+  let validationError = '';
 
   const { store } = await mutateProfilesStore((s) => {
     const existingIdx = rawId ? s.profiles.findIndex((p) => p.id === rawId) : -1;
+    const existing = existingIdx >= 0 ? s.profiles[existingIdx] : null;
 
-    if (existingIdx >= 0) {
+    const effectiveProviderType = hasField('providerType')
+      ? String(rawProfile.providerType || '').trim()
+      : existing
+        ? existing.providerType
+        : rawProfile.protocol === 'gemini_web'
+          ? 'gemini_web'
+          : 'gemini';
+    const isGeminiWeb =
+      effectiveProviderType === 'gemini_web' ||
+      rawProfile.protocol === 'gemini_web' ||
+      Boolean(
+        PROVIDER_PRESETS[effectiveProviderType] &&
+          (PROVIDER_PRESETS[effectiveProviderType].protocol === 'gemini_web' ||
+            PROVIDER_PRESETS[effectiveProviderType].requiresApiKey === false)
+      );
+
+    const effectiveModel =
+      rawModel ||
+      (isGeminiWeb ? PROVIDER_PRESETS.gemini_web.defaultModel : '');
+
+    if (!rawApiKey && !isGeminiWeb) {
+      validationError = 'API key is required.';
+      return { changed: false };
+    }
+    if (!effectiveModel) {
+      validationError = 'Model ID is required.';
+      return { changed: false };
+    }
+
+    if (existingIdx >= 0 && existing) {
       action = 'updated';
-      const existing = s.profiles[existingIdx];
-      const hasField = (key) => Object.prototype.hasOwnProperty.call(rawProfile, key);
 
       const normalized = normalizeProfile(
         {
@@ -2911,7 +3461,14 @@ export async function handleUpsertProfile(rawProfile) {
           providerType: hasField('providerType') ? rawProfile.providerType : existing.providerType,
           baseUrl: hasField('baseUrl') ? rawProfile.baseUrl : existing.baseUrl,
           apiKey: rawApiKey,
-          model: rawModel,
+          model: effectiveModel,
+          accountIndex: hasField('accountIndex') ? rawProfile.accountIndex : existing.accountIndex,
+          accountEmail: hasField('accountEmail') ? rawProfile.accountEmail : existing.accountEmail,
+          accountTier: hasField('accountTier') ? rawProfile.accountTier : existing.accountTier,
+          modelLabel: hasField('modelLabel') ? rawProfile.modelLabel : existing.modelLabel,
+          autoDeleteChat: hasField('autoDeleteChat')
+            ? rawProfile.autoDeleteChat
+            : existing.autoDeleteChat,
           reasoningLevel: hasField('reasoningLevel')
             ? rawProfile.reasoningLevel
             : existing.reasoningLevel,
@@ -2932,7 +3489,8 @@ export async function handleUpsertProfile(rawProfile) {
       const credentialsOrTargetChanged =
         normalized.apiKey !== existing.apiKey ||
         normalized.model !== existing.model ||
-        normalized.baseUrl !== existing.baseUrl;
+        normalized.baseUrl !== existing.baseUrl ||
+        normalized.accountIndex !== existing.accountIndex;
 
       if (credentialsOrTargetChanged) {
         normalized.status = 'idle';
@@ -2954,9 +3512,10 @@ export async function handleUpsertProfile(rawProfile) {
     const newProfile = normalizeProfile(
       {
         ...rawProfile,
+        providerType: effectiveProviderType || 'gemini',
         id: newId,
         apiKey: rawApiKey,
-        model: rawModel,
+        model: effectiveModel,
         status: 'idle',
         cooldownUntil: 0,
         lastError: '',
@@ -2978,6 +3537,10 @@ export async function handleUpsertProfile(rawProfile) {
     savedProfile = newProfile;
     return { changed: true };
   });
+
+  if (validationError) {
+    return { ok: false, error: validationError };
+  }
 
   if (savedProfile) {
     const verb = action === 'updated' ? 'Updated' : 'Added';
@@ -3014,7 +3577,7 @@ export async function handleDeleteProfile(profileId) {
 
     if (s.activeProfileId === targetId) {
       const nextActive =
-        s.profiles.find((p) => p.enabled !== false && p.apiKey.length > 0) ||
+        s.profiles.find((p) => isProfileConfigured(p)) ||
         s.profiles.find((p) => p.enabled !== false) ||
         null;
       s.activeProfileId = nextActive ? nextActive.id : '';
@@ -3112,7 +3675,7 @@ export async function handleSetProfileEnabled(profileId, enabled) {
     if (!nextEnabled && s.activeProfileId === target.id) {
       wasActive = true;
       const replacement =
-        s.profiles.find((p) => p.enabled !== false && p.id !== target.id && p.apiKey.length > 0) ||
+        s.profiles.find((p) => p.id !== target.id && isProfileConfigured(p)) ||
         s.profiles.find((p) => p.enabled !== false && p.id !== target.id) ||
         null;
       if (replacement) {
@@ -3241,7 +3804,7 @@ export async function handleEnableAllProfiles() {
     const hasValidActive =
       Boolean(s.activeProfileId) && s.profiles.some((p) => p.id === s.activeProfileId);
     if (!hasValidActive) {
-      const firstUsable = s.profiles.find((p) => p.apiKey.length > 0) || s.profiles[0] || null;
+      const firstUsable = s.profiles.find((p) => isProfileConfigured(p)) || s.profiles[0] || null;
       s.activeProfileId = firstUsable ? firstUsable.id : '';
     }
     return { changed: true };
@@ -4026,7 +4589,17 @@ function dispatchRuntimeMessage(message, sender) {
     case 'NEXT_ACTIVE_PROFILE':
       return handleNextActiveProfile();
     case 'FETCH_PROVIDER_MODELS':
-      return handleFetchProviderModels(message.providerType, message.apiKey, message.baseUrl);
+      return handleFetchProviderModels(
+        message.providerType,
+        message.apiKey,
+        message.baseUrl,
+        message.accountIndex,
+        message.protocol
+      );
+    case 'TEST_GEMINI_WEB_SESSION':
+      return handleTestGeminiWebSession(message.accountIndex);
+    case 'LIST_GEMINI_WEB_ACCOUNTS':
+      return handleListGeminiWebAccounts(message.maxSlots);
     case 'RESET_PROFILE_STATUSES':
       return handleResetProfileStatuses();
     case 'CLEAR_LOGS':

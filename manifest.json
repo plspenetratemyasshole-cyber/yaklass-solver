@@ -9,7 +9,10 @@
   "host_permissions": [
     "https://*.yaklass.ru/*",
     "https://generativelanguage.googleapis.com/*",
-    "https://*/*"
+    "https://*/*",
+    "https://gemini.google.com/*",
+    "https://push.clients6.google.com/*",
+    "https://content-push.googleapis.com/*"
   ],
   "background": {
     "service_worker": "background.js",
