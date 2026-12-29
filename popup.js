@@ -617,9 +617,9 @@ function renderProvidersList() {
     if (isActive) row.classList.add('is-active');
     if (!isEnabled) row.classList.add('is-disabled');
 
-    // Main horizontal row
-    const main = document.createElement('div');
-    main.className = 'provider-row-main';
+    // Left controls column (enable toggle + up/down arrows)
+    const controls = document.createElement('div');
+    controls.className = 'provider-row-controls';
 
     // ON/OFF toggle switch
     const toggleBtn = document.createElement('button');
@@ -649,7 +649,7 @@ function renderProvidersList() {
         toggleBtn.disabled = false;
       }
     });
-    main.appendChild(toggleBtn);
+    controls.appendChild(toggleBtn);
 
     // Priority Up / Down
     const prioWrap = document.createElement('div');
@@ -673,79 +673,37 @@ function renderProvidersList() {
 
     prioWrap.appendChild(upBtn);
     prioWrap.appendChild(downBtn);
-    main.appendChild(prioWrap);
+    controls.appendChild(prioWrap);
+    row.appendChild(controls);
 
-    // Body (2 compact lines)
+    // Main body wrapper (2 clean rows + optional error line)
     const body = document.createElement('div');
     body.className = 'provider-body';
 
+    const rawName = typeof profile.name === 'string' ? profile.name.trim() : '';
+    const accountEmail = typeof profile.accountEmail === 'string' ? profile.accountEmail.trim() : '';
+    const isGeminiWeb = isGeminiWebProfile(profile);
+    const isGenericGeminiName =
+      !rawName || /^(gemini(\s+web)?|provider|browser|google\s+gemini)$/i.test(rawName);
+    const displayTitle =
+      isGeminiWeb && accountEmail && isGenericGeminiName
+        ? accountEmail
+        : rawName || accountEmail || 'Provider';
+    const titleHasEmail =
+      Boolean(accountEmail) && displayTitle.toLowerCase().includes(accountEmail.toLowerCase());
+
+    // Row 1: Card Header (title left + actions right)
     const lineTop = document.createElement('div');
     lineTop.className = 'provider-line-top';
 
     const nameEl = document.createElement('span');
     nameEl.className = 'provider-name';
-    nameEl.textContent = profile.name || 'Provider';
-    nameEl.title = profile.name || 'Provider';
+    nameEl.textContent = displayTitle;
+    nameEl.title =
+      rawName && accountEmail && !titleHasEmail ? `${rawName} (${accountEmail})` : displayTitle;
     lineTop.appendChild(nameEl);
 
-    if (profile.supportsVision !== false) {
-      const vision = document.createElement('span');
-      vision.className = 'vision-icon';
-      vision.textContent = '👁';
-      vision.title = 'Supports Images / Vision';
-      lineTop.appendChild(vision);
-    }
-
-    if (isGeminiWebProfile(profile)) {
-      const sessionPill = document.createElement('span');
-      sessionPill.className = 'session-pill';
-      const sessionLabel = formatBrowserSessionLabel(profile);
-      sessionPill.textContent = sessionLabel;
-      sessionPill.title = `${sessionLabel} — Uses your logged-in Google Gemini browser session (no API key needed)`;
-      lineTop.appendChild(sessionPill);
-
-      const tierMeta = getTierBadgeMeta(profile.accountTier);
-      if (tierMeta) {
-        const tierPill = document.createElement('span');
-        tierPill.className = `tier-pill ${tierMeta.className}`;
-        tierPill.textContent = tierMeta.upper;
-        tierPill.title = `Gemini subscription tier: ${tierMeta.tier}`;
-        lineTop.appendChild(tierPill);
-      }
-    } else {
-      const keyEl = document.createElement('span');
-      const masked = maskApiKey(profile.apiKey);
-      keyEl.className = masked ? 'masked-key' : 'masked-key missing';
-      keyEl.textContent = masked || 'No key';
-      lineTop.appendChild(keyEl);
-    }
-
-    const lineBottom = document.createElement('div');
-    lineBottom.className = 'provider-line-bottom';
-
-    const modelBadge = document.createElement('span');
-    modelBadge.className = 'model-badge';
-    const modelDisplay = getDisplayModelLabel(profile);
-    modelBadge.textContent = modelDisplay;
-    modelBadge.title =
-      profile.model && modelDisplay !== profile.model
-        ? `${modelDisplay} (${profile.model})`
-        : profile.model || '';
-    lineBottom.appendChild(modelBadge);
-
-    if (profile.reasoningLevel && profile.reasoningLevel !== 'default') {
-      const rBadge = document.createElement('span');
-      rBadge.className = 'reasoning-badge';
-      rBadge.textContent = profile.reasoningLevel;
-      rBadge.title = `Reasoning level: ${profile.reasoningLevel}`;
-      lineBottom.appendChild(rBadge);
-    }
-
-    body.appendChild(lineTop);
-    body.appendChild(lineBottom);
-    main.appendChild(body);
-
-    // Right actions: status pill + Use + Edit + Delete
+    // Right actions: status pill + Use + Solo + Edit + Delete
     const actions = document.createElement('div');
     actions.className = 'provider-actions';
 
@@ -819,8 +777,86 @@ function renderProvidersList() {
     delBtn.addEventListener('click', () => deleteProfile(profile.id));
     actions.appendChild(delBtn);
 
-    main.appendChild(actions);
-    row.appendChild(main);
+    lineTop.appendChild(actions);
+
+    // Row 2: Badges / Metadata Row (wraps cleanly)
+    const lineBottom = document.createElement('div');
+    lineBottom.className = 'provider-line-bottom';
+
+    const modelBadge = document.createElement('span');
+    modelBadge.className = 'model-badge';
+    const modelDisplay = getDisplayModelLabel(profile);
+    modelBadge.textContent = modelDisplay;
+    modelBadge.title =
+      profile.model && modelDisplay !== profile.model
+        ? `${modelDisplay} (${profile.model})`
+        : profile.model || '';
+    lineBottom.appendChild(modelBadge);
+
+    if (profile.reasoningLevel && profile.reasoningLevel !== 'default') {
+      const rBadge = document.createElement('span');
+      rBadge.className = 'reasoning-badge';
+      rBadge.textContent = profile.reasoningLevel;
+      rBadge.title = `Reasoning level: ${profile.reasoningLevel}`;
+      lineBottom.appendChild(rBadge);
+    }
+
+    if (isGeminiWeb) {
+      const tierMeta = getTierBadgeMeta(profile.accountTier);
+      if (tierMeta) {
+        const tierPill = document.createElement('span');
+        tierPill.className = `tier-pill ${tierMeta.className}`;
+        tierPill.textContent = tierMeta.upper;
+        tierPill.title = `Gemini subscription tier: ${tierMeta.tier}`;
+        lineBottom.appendChild(tierPill);
+      }
+
+      const fullSessionLabel = formatBrowserSessionLabel(profile);
+      if (accountEmail && !titleHasEmail) {
+        const emailPill = document.createElement('span');
+        emailPill.className = 'session-pill email-pill';
+        emailPill.textContent = accountEmail;
+        emailPill.title = `${accountEmail} — Uses your logged-in Google Gemini browser session (no API key needed)`;
+        lineBottom.appendChild(emailPill);
+      }
+
+      const idx = normalizeAccountIndex(profile?.accountIndex);
+      const shortSessionLabel = profile?.autoDeleteChat !== false ? `/u/${idx} · Temp` : `/u/${idx}`;
+      const sessionPill = document.createElement('span');
+      sessionPill.className = 'session-pill';
+      sessionPill.textContent = shortSessionLabel;
+      sessionPill.title = `${fullSessionLabel} — Uses your logged-in Google Gemini browser session (no API key needed)`;
+      lineBottom.appendChild(sessionPill);
+    } else {
+      const keyEl = document.createElement('span');
+      const masked = maskApiKey(profile.apiKey);
+      keyEl.className = masked ? 'masked-key' : 'masked-key missing';
+      keyEl.textContent = masked || 'No key';
+      lineBottom.appendChild(keyEl);
+
+      const presetName =
+        (profile.providerType && PROVIDER_PRESETS[profile.providerType]?.name) ||
+        profile.providerType ||
+        '';
+      if (presetName) {
+        const typePill = document.createElement('span');
+        typePill.className = 'provider-type-pill';
+        typePill.textContent = presetName;
+        typePill.title = `Provider type: ${presetName}`;
+        lineBottom.appendChild(typePill);
+      }
+    }
+
+    if (profile.supportsVision !== false) {
+      const vision = document.createElement('span');
+      vision.className = 'vision-icon';
+      vision.textContent = '👁';
+      vision.title = 'Supports Images / Vision';
+      lineBottom.appendChild(vision);
+    }
+
+    body.appendChild(lineTop);
+    body.appendChild(lineBottom);
 
     // Inline lastError row
     if (profile.lastError && String(profile.lastError).trim()) {
@@ -831,8 +867,10 @@ function renderProvidersList() {
       }
       errLine.textContent = String(profile.lastError).trim();
       errLine.title = String(profile.lastError).trim();
-      row.appendChild(errLine);
+      body.appendChild(errLine);
     }
+
+    row.appendChild(body);
 
     elements.providersList.appendChild(row);
   });

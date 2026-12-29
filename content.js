@@ -2771,6 +2771,7 @@
       gap: 5px;
       max-height: 280px;
       overflow-y: auto;
+      overflow-x: hidden;
       overscroll-behavior: contain;
       padding-right: 1px;
     }
@@ -2819,13 +2820,15 @@
 
     .yk-sp-provider-row {
       display: flex;
-      flex-direction: column;
-      gap: 3px;
-      padding: 6px 7px;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 7px 8px;
       border: 1px solid #e2e8f0;
       border-left: 3px solid transparent;
       border-radius: 7px;
       background: #ffffff;
+      overflow: hidden;
+      min-width: 0;
     }
 
     .yk-sp-provider-row:hover {
@@ -2846,10 +2849,12 @@
       border-color: #cbd5e1;
     }
 
-    .yk-sp-provider-main {
+    .yk-sp-provider-controls {
+      flex-shrink: 0;
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
+      padding-top: 2px;
     }
 
     .yk-sp-switch {
@@ -2937,74 +2942,121 @@
       min-width: 0;
       display: flex;
       flex-direction: column;
-      gap: 2px;
+      gap: 5px;
     }
 
-    .yk-sp-line-top,
+    .yk-sp-line-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+
     .yk-sp-line-bottom {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 4px;
       min-width: 0;
     }
 
     .yk-sp-provider-name {
-      font-size: 12px;
-      font-weight: 700;
+      flex: 1;
+      min-width: 0;
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.25;
       color: #0f172a;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
 
+    .yk-sp-model-badge,
+    .yk-sp-reasoning-badge,
+    .yk-sp-session-pill,
+    .yk-sp-tier-pill,
+    .yk-sp-masked-key,
+    .yk-sp-provider-type-pill,
     .yk-sp-vision-icon {
-      font-size: 10.5px;
-      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      line-height: 1.2;
+      padding: 2px 6px;
+      font-size: 11px;
+      border-radius: 4px;
+      max-width: 100%;
+      min-width: 0;
+      vertical-align: middle;
+    }
+
+    .yk-sp-vision-icon {
+      padding: 2px 4px;
+      border-radius: 4px;
+      background: #f1f5f9;
+      border: 1px solid #e2e8f0;
       flex-shrink: 0;
       cursor: help;
     }
 
     .yk-sp-masked-key {
       font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 9.5px;
+      font-size: 10.5px;
       color: #64748b;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      white-space: nowrap;
       flex-shrink: 0;
     }
 
     .yk-sp-masked-key.missing {
       color: #dc2626;
+      background: #fef2f2;
+      border-color: #fecaca;
       font-weight: 700;
     }
 
+    .yk-sp-provider-type-pill {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      color: #475569;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 140px;
+    }
+
     .yk-sp-session-pill {
-      display: inline-flex;
-      align-items: center;
-      padding: 1px 5px;
       border-radius: 999px;
       background: #ecfdf5;
       border: 1px solid #a7f3d0;
       color: #059669;
-      font-size: 9px;
-      font-weight: 700;
+      font-weight: 600;
       white-space: nowrap;
-      max-width: 195px;
       overflow: hidden;
       text-overflow: ellipsis;
       flex-shrink: 0;
     }
 
+    .yk-sp-session-pill.email-pill {
+      display: inline-block;
+      max-width: 170px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex-shrink: 1;
+    }
+
     .yk-sp-tier-pill {
-      display: inline-flex;
-      align-items: center;
-      padding: 1px 6px;
       border-radius: 999px;
-      font-size: 9px;
+      font-size: 10px;
       font-weight: 800;
       letter-spacing: 0.04em;
       text-transform: uppercase;
       white-space: nowrap;
       flex-shrink: 0;
-      line-height: 1.35;
     }
 
     .yk-sp-tier-pill.tier-ultra {
@@ -3071,13 +3123,11 @@
     .yk-sp-model-badge {
       display: inline-block;
       max-width: 195px;
-      padding: 1px 5px;
-      border-radius: 4px;
       background: #f1f5f9;
       border: 1px solid #e2e8f0;
       color: #334155;
       font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-      font-size: 9.5px;
+      font-size: 10.5px;
       font-weight: 600;
       white-space: nowrap;
       overflow: hidden;
@@ -3085,12 +3135,10 @@
     }
 
     .yk-sp-reasoning-badge {
-      padding: 1px 4px;
-      border-radius: 4px;
       background: #f5f3ff;
       border: 1px solid #ddd6fe;
       color: #6d28d9;
-      font-size: 9px;
+      font-size: 10px;
       font-weight: 700;
       text-transform: uppercase;
       flex-shrink: 0;
@@ -3099,8 +3147,9 @@
     .yk-sp-provider-actions {
       display: flex;
       align-items: center;
-      gap: 3px;
+      gap: 4px;
       flex-shrink: 0;
+      white-space: nowrap;
     }
 
     .yk-sp-status-pill {
@@ -3224,8 +3273,7 @@
     }
 
     .yk-sp-last-error {
-      margin-left: 40px;
-      padding: 2px 5px;
+      padding: 2px 6px;
       border-radius: 4px;
       font-size: 10px;
       line-height: 1.25;
@@ -3235,6 +3283,7 @@
       color: #dc2626;
       background: #fef2f2;
       border: 1px solid #fecaca;
+      min-width: 0;
     }
 
     .yk-sp-last-error.warn {
@@ -4858,8 +4907,9 @@
       if (isActive) row.classList.add('is-active');
       if (!isEnabled) row.classList.add('is-disabled');
 
-      const main = document.createElement('div');
-      main.className = 'yk-sp-provider-main';
+      // Left controls column (enable toggle + up/down arrows)
+      const controls = document.createElement('div');
+      controls.className = 'yk-sp-provider-controls';
 
       // ON/OFF toggle switch
       const toggleBtn = document.createElement('button');
@@ -4893,7 +4943,7 @@
           toggleBtn.disabled = false;
         }
       });
-      main.appendChild(toggleBtn);
+      controls.appendChild(toggleBtn);
 
       // Priority ▲ / ▼
       const prioWrap = document.createElement('div');
@@ -4917,77 +4967,35 @@
 
       prioWrap.appendChild(upBtn);
       prioWrap.appendChild(downBtn);
-      main.appendChild(prioWrap);
+      controls.appendChild(prioWrap);
+      row.appendChild(controls);
 
-      // Body
+      // Main body wrapper (2 clean rows + optional error line)
       const body = document.createElement('div');
       body.className = 'yk-sp-provider-body';
 
+      const rawName = typeof profile.name === 'string' ? profile.name.trim() : '';
+      const accountEmail = typeof profile.accountEmail === 'string' ? profile.accountEmail.trim() : '';
+      const isGeminiWeb = isGeminiWebProfile(profile);
+      const isGenericGeminiName =
+        !rawName || /^(gemini(\s+web)?|provider|browser|google\s+gemini)$/i.test(rawName);
+      const displayTitle =
+        isGeminiWeb && accountEmail && isGenericGeminiName
+          ? accountEmail
+          : rawName || accountEmail || 'Provider';
+      const titleHasEmail =
+        Boolean(accountEmail) && displayTitle.toLowerCase().includes(accountEmail.toLowerCase());
+
+      // Row 1: Card Header (title left + actions right)
       const lineTop = document.createElement('div');
       lineTop.className = 'yk-sp-line-top';
 
       const nameEl = document.createElement('span');
       nameEl.className = 'yk-sp-provider-name';
-      nameEl.textContent = profile.name || 'Provider';
-      nameEl.title = profile.name || 'Provider';
+      nameEl.textContent = displayTitle;
+      nameEl.title =
+        rawName && accountEmail && !titleHasEmail ? `${rawName} (${accountEmail})` : displayTitle;
       lineTop.appendChild(nameEl);
-
-      if (profile.supportsVision !== false) {
-        const visionEl = document.createElement('span');
-        visionEl.className = 'yk-sp-vision-icon';
-        visionEl.textContent = '👁';
-        visionEl.title = 'Supports Images / Vision';
-        lineTop.appendChild(visionEl);
-      }
-
-      if (isGeminiWebProfile(profile)) {
-        const sessionPill = document.createElement('span');
-        sessionPill.className = 'yk-sp-session-pill';
-        const sessionLabel = formatBrowserSessionLabel(profile);
-        sessionPill.textContent = sessionLabel;
-        sessionPill.title = `${sessionLabel} — Uses your logged-in Google Gemini browser session (no API key needed)`;
-        lineTop.appendChild(sessionPill);
-
-        const tierMeta = getTierBadgeMetaLocal(profile.accountTier);
-        if (tierMeta) {
-          const tierPill = document.createElement('span');
-          tierPill.className = `yk-sp-tier-pill ${tierMeta.className}`;
-          tierPill.textContent = tierMeta.upper;
-          tierPill.title = `Gemini subscription tier: ${tierMeta.tier}`;
-          lineTop.appendChild(tierPill);
-        }
-      } else {
-        const keyEl = document.createElement('span');
-        const masked = maskApiKeyLocal(profile.apiKey);
-        keyEl.className = masked ? 'yk-sp-masked-key' : 'yk-sp-masked-key missing';
-        keyEl.textContent = masked || 'No key';
-        lineTop.appendChild(keyEl);
-      }
-
-      const lineBottom = document.createElement('div');
-      lineBottom.className = 'yk-sp-line-bottom';
-
-      const modelBadge = document.createElement('span');
-      modelBadge.className = 'yk-sp-model-badge';
-      const modelDisplay = getDisplayModelLabelLocal(profile);
-      modelBadge.textContent = modelDisplay;
-      modelBadge.title =
-        profile.model && modelDisplay !== profile.model
-          ? `${modelDisplay} (${profile.model})`
-          : profile.model || '';
-      lineBottom.appendChild(modelBadge);
-
-      if (profile.reasoningLevel && profile.reasoningLevel !== 'default') {
-        const rBadge = document.createElement('span');
-        rBadge.className = 'yk-sp-reasoning-badge';
-        rBadge.textContent = String(profile.reasoningLevel);
-        rBadge.title = `Reasoning level: ${profile.reasoningLevel}`;
-        lineBottom.appendChild(rBadge);
-      }
-
-      body.appendChild(lineTop);
-      body.appendChild(lineBottom);
-      main.appendChild(body);
 
       // Right actions
       const actions = document.createElement('div');
@@ -5072,8 +5080,84 @@
       delBtn.addEventListener('click', () => deleteSettingsProfile(profile));
       actions.appendChild(delBtn);
 
-      main.appendChild(actions);
-      row.appendChild(main);
+      lineTop.appendChild(actions);
+
+      // Row 2: Badges / Metadata Row (wraps cleanly)
+      const lineBottom = document.createElement('div');
+      lineBottom.className = 'yk-sp-line-bottom';
+
+      const modelBadge = document.createElement('span');
+      modelBadge.className = 'yk-sp-model-badge';
+      const modelDisplay = getDisplayModelLabelLocal(profile);
+      modelBadge.textContent = modelDisplay;
+      modelBadge.title =
+        profile.model && modelDisplay !== profile.model
+          ? `${modelDisplay} (${profile.model})`
+          : profile.model || '';
+      lineBottom.appendChild(modelBadge);
+
+      if (profile.reasoningLevel && profile.reasoningLevel !== 'default') {
+        const rBadge = document.createElement('span');
+        rBadge.className = 'yk-sp-reasoning-badge';
+        rBadge.textContent = String(profile.reasoningLevel);
+        rBadge.title = `Reasoning level: ${profile.reasoningLevel}`;
+        lineBottom.appendChild(rBadge);
+      }
+
+      if (isGeminiWeb) {
+        const tierMeta = getTierBadgeMetaLocal(profile.accountTier);
+        if (tierMeta) {
+          const tierPill = document.createElement('span');
+          tierPill.className = `yk-sp-tier-pill ${tierMeta.className}`;
+          tierPill.textContent = tierMeta.upper;
+          tierPill.title = `Gemini subscription tier: ${tierMeta.tier}`;
+          lineBottom.appendChild(tierPill);
+        }
+
+        const fullSessionLabel = formatBrowserSessionLabel(profile);
+        if (accountEmail && !titleHasEmail) {
+          const emailPill = document.createElement('span');
+          emailPill.className = 'yk-sp-session-pill email-pill';
+          emailPill.textContent = accountEmail;
+          emailPill.title = `${accountEmail} — Uses your logged-in Google Gemini browser session (no API key needed)`;
+          lineBottom.appendChild(emailPill);
+        }
+
+        const idx = normalizeAccountIndexLocal(profile?.accountIndex);
+        const shortSessionLabel = profile?.autoDeleteChat !== false ? `/u/${idx} · Temp` : `/u/${idx}`;
+        const sessionPill = document.createElement('span');
+        sessionPill.className = 'yk-sp-session-pill';
+        sessionPill.textContent = shortSessionLabel;
+        sessionPill.title = `${fullSessionLabel} — Uses your logged-in Google Gemini browser session (no API key needed)`;
+        lineBottom.appendChild(sessionPill);
+      } else {
+        const keyEl = document.createElement('span');
+        const masked = maskApiKeyLocal(profile.apiKey);
+        keyEl.className = masked ? 'yk-sp-masked-key' : 'yk-sp-masked-key missing';
+        keyEl.textContent = masked || 'No key';
+        lineBottom.appendChild(keyEl);
+
+        const preset = profile.providerType ? getPreset(profile.providerType) : null;
+        const presetName = (preset && preset.name) || profile.providerType || '';
+        if (presetName) {
+          const typePill = document.createElement('span');
+          typePill.className = 'yk-sp-provider-type-pill';
+          typePill.textContent = presetName;
+          typePill.title = `Provider type: ${presetName}`;
+          lineBottom.appendChild(typePill);
+        }
+      }
+
+      if (profile.supportsVision !== false) {
+        const visionEl = document.createElement('span');
+        visionEl.className = 'yk-sp-vision-icon';
+        visionEl.textContent = '👁';
+        visionEl.title = 'Supports Images / Vision';
+        lineBottom.appendChild(visionEl);
+      }
+
+      body.appendChild(lineTop);
+      body.appendChild(lineBottom);
 
       if (profile.lastError && String(profile.lastError).trim()) {
         const errLine = document.createElement('div');
@@ -5082,9 +5166,10 @@
         const errText = String(profile.lastError).trim();
         errLine.textContent = errText;
         errLine.title = errText;
-        row.appendChild(errLine);
+        body.appendChild(errLine);
       }
 
+      row.appendChild(body);
       ui.spProvidersList.appendChild(row);
     });
   }

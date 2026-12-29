@@ -14,6 +14,7 @@ const GEMINI_WEB_SESSION_TIMEOUT_MS = 25000;
 const GEMINI_WEB_UPLOAD_TIMEOUT_MS = 30000;
 const GEMINI_WEB_DELETE_TIMEOUT_MS = 3000;
 const GEMINI_WEB_PUSH_ID = 'feeds/mcudyrk2a4khkz';
+const GEMINI_WEB_CLIENT_PCTX = 'CgcSBWjK7pYx';
 const GEMINI_WEB_UPLOAD_ENDPOINTS = [
   'https://push.clients6.google.com/upload/',
   'https://content-push.googleapis.com/upload/',
@@ -3023,15 +3024,17 @@ function inferImageFilename(img, index, mimeType) {
  * Upload a single base64 image to Google's resumable upload endpoint for Gemini Web vision.
  *
  * @param {{ label?: string, mimeType?: string, base64: string }} img
+ * @param {number} [accountIndex=0]
  * @param {AbortSignal | null} [signal=null]
  * @param {number} [index=0]
  * @returns {Promise<{ fileId: string, filename: string, mimeType: string }>}
  */
-export async function uploadGeminiWebImage(img, signal = null, index = 0) {
+export async function uploadGeminiWebImage(img, accountIndex = 0, signal = null, index = 0) {
   if (!img || typeof img.base64 !== 'string' || !img.base64.trim()) {
     throw new Error('Image base64 data is missing.');
   }
 
+  const idx = Number.isInteger(accountIndex) ? accountIndex : 0;
   const mimeType =
     typeof img.mimeType === 'string' && img.mimeType.trim() ? img.mimeType.trim() : 'image/png';
   const filename = inferImageFilename(img, index, mimeType);
@@ -3041,87 +3044,98 @@ export async function uploadGeminiWebImage(img, signal = null, index = 0) {
   }
 
   let lastError = 'Image upload failed.';
+  let uploadHostUsed = '';
+  let uploadUrl = '';
 
+  // Step 1: Start Google resumable upload session (scoped to authuser=${idx}).
+  // Fallback to content-push.googleapis.com only if push.clients6.google.com fails at Step 1.
   for (const uploadHost of GEMINI_WEB_UPLOAD_ENDPOINTS) {
+    const startUrl = `${uploadHost}?authuser=${idx}`;
     try {
-      // Step 1: Start Google resumable upload session
       const startResp = await fetchWithTimeout(
-        uploadHost,
+        startUrl,
         {
           method: 'POST',
           credentials: 'include',
           headers: {
+            'Push-ID': GEMINI_WEB_PUSH_ID,
+            'X-Tenant-Id': 'bard-storage',
+            'X-Client-Pctx': GEMINI_WEB_CLIENT_PCTX,
             'X-Goog-Upload-Protocol': 'resumable',
             'X-Goog-Upload-Command': 'start',
             'X-Goog-Upload-Header-Content-Length': String(bytes.byteLength),
             'X-Goog-Upload-Header-Content-Type': mimeType,
-            'Push-ID': GEMINI_WEB_PUSH_ID,
-            'X-Tenant-Id': 'bard-storage',
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
           },
+          body: `File name: ${filename}`,
         },
         GEMINI_WEB_UPLOAD_TIMEOUT_MS,
         signal
       );
 
-      const uploadUrl =
+      const candidateUrl =
         startResp.headers && typeof startResp.headers.get === 'function'
           ? startResp.headers.get('x-goog-upload-url') || startResp.headers.get('X-Goog-Upload-URL')
           : '';
 
-      if (!startResp.ok || !uploadUrl) {
-        lastError = `Upload start failed at ${uploadHost} (HTTP ${startResp.status}${
-          uploadUrl ? '' : ', missing X-Goog-Upload-URL'
+      if (!startResp.ok || !candidateUrl) {
+        lastError = `Upload start failed at ${startUrl} (HTTP ${startResp.status}${
+          candidateUrl ? '' : ', missing X-Goog-Upload-URL'
         })`;
         continue;
       }
 
-      // Step 2: Upload binary bytes and finalize
-      const finalizeResp = await fetchWithTimeout(
-        uploadUrl,
-        {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'X-Goog-Upload-Command': 'upload, finalize',
-            'X-Goog-Upload-Offset': '0',
-            'Content-Type': mimeType,
-            'Push-ID': GEMINI_WEB_PUSH_ID,
-            'X-Tenant-Id': 'bard-storage',
-          },
-          body: bytes,
-        },
-        GEMINI_WEB_UPLOAD_TIMEOUT_MS,
-        signal
-      );
-
-      const finalizeText = (await finalizeResp.text()).trim();
-      if (!finalizeResp.ok) {
-        lastError = `Upload finalize failed at ${uploadHost} (HTTP ${finalizeResp.status}): ${finalizeText.slice(0, 160)}`;
-        continue;
-      }
-
-      const contribMatch = finalizeText.match(/\/contrib_service\/[^\s"'\\<>]+/);
-      const fileId = contribMatch
-        ? contribMatch[0]
-        : finalizeText.startsWith('/') && !/\s/.test(finalizeText)
-          ? finalizeText
-          : '';
-
-      if (!fileId) {
-        lastError = `Upload finalize returned unexpected path from ${uploadHost}: ${finalizeText.slice(0, 160)}`;
-        continue;
-      }
-
-      return { fileId, filename, mimeType };
+      uploadHostUsed = startUrl;
+      uploadUrl = candidateUrl;
+      break;
     } catch (err) {
       if (err && err.name === 'AbortError' && !err.isTimeout) {
         throw err;
       }
-      lastError = err && err.message ? err.message : `Upload error at ${uploadHost}`;
+      lastError = err && err.message ? err.message : `Upload start error at ${startUrl}`;
     }
   }
 
-  throw new Error(lastError);
+  if (!uploadUrl) {
+    throw new Error(lastError);
+  }
+
+  // Step 2: Upload binary Blob and finalize at the returned X-Goog-Upload-URL
+  const finalizeResp = await fetchWithTimeout(
+    uploadUrl,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Push-ID': GEMINI_WEB_PUSH_ID,
+        'X-Tenant-Id': 'bard-storage',
+        'X-Client-Pctx': GEMINI_WEB_CLIENT_PCTX,
+        'X-Goog-Upload-Command': 'upload, finalize',
+        'X-Goog-Upload-Offset': '0',
+      },
+      body: new Blob([bytes], { type: mimeType }),
+    },
+    GEMINI_WEB_UPLOAD_TIMEOUT_MS,
+    signal
+  );
+
+  const finalizeText = (await finalizeResp.text()).trim();
+  if (!finalizeResp.ok) {
+    throw new Error(
+      `Upload finalize failed at ${uploadHostUsed} (HTTP ${finalizeResp.status}): ${finalizeText.slice(0, 160)}`
+    );
+  }
+
+  const contribMatch = finalizeText.match(/\/contrib_service\/[^\s"'\\<>]+/);
+  const fileId = contribMatch ? contribMatch[0] : '';
+
+  if (!fileId) {
+    throw new Error(
+      `Upload finalize returned unexpected path from ${uploadHostUsed}: ${finalizeText.slice(0, 160)}`
+    );
+  }
+
+  return { fileId, filename, mimeType };
 }
 
 function buildGeminiWebEndpointUrl(accountIndex, endpointPath, session, reqId, extraParams = {}) {
@@ -3384,13 +3398,13 @@ export async function callGeminiWeb(profile = {}, payload = {}, signal = null) {
   }
 
   // 2. Upload vision images (if any); log warning and continue if any individual upload fails
-  const uploadedFileEntries = [];
+  const uploadedItems = [];
   const uploadedImageNotes = [];
   for (let i = 0; i < validImages.length; i++) {
     const img = validImages[i];
     try {
-      const uploaded = await uploadGeminiWebImage(img, signal, i);
-      uploadedFileEntries.push([[uploaded.fileId, 1, null, uploaded.mimeType], uploaded.filename]);
+      const uploaded = await uploadGeminiWebImage(img, accountIndex, signal, i);
+      uploadedItems.push(uploaded);
       uploadedImageNotes.push(`${formatImageMarkerText(img, i)} file "${uploaded.filename}"`);
     } catch (err) {
       if (err && err.name === 'AbortError' && !err.isTimeout) {
@@ -3408,6 +3422,8 @@ export async function callGeminiWeb(profile = {}, payload = {}, signal = null) {
       );
     }
   }
+
+  const uploadedFileEntries = uploadedItems.map((f) => [[f.fileId, 1], f.filename]);
 
   // 3. Build single combined prompt enforcing strict raw JSON output
   const systemBlock = buildOpenAiSystemPrompt(systemInstruction, responseSchema);
@@ -3534,7 +3550,7 @@ export async function callGeminiWeb(profile = {}, payload = {}, signal = null) {
   };
 
   // 4. Execute StreamGenerate with real model header switching, HTTP 400 fallbacks,
-  //    and 1x expired-session refresh retry
+  //    BardErrorInfo [1100] image attachment retry, and 1x expired-session refresh retry
   let finalPostResult = null;
   let parsedStream = null;
   let activeSession = session;
@@ -3542,31 +3558,26 @@ export async function callGeminiWeb(profile = {}, payload = {}, signal = null) {
 
   for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt++) {
     const targetHexId = resolveTargetHexId(requestedModel, activeSession);
+    const fullModelHeader = targetHexId
+      ? JSON.stringify([1, null, null, null, targetHexId, null, null, 0, [4], null, null, 1])
+      : '';
+    const shortModelHeader = targetHexId
+      ? JSON.stringify([1, null, null, null, targetHexId])
+      : '';
+    let sentJspbHeader = '';
     let postResult;
 
     if (targetHexId) {
-      const fullModelHeader = JSON.stringify([
-        1,
-        null,
-        null,
-        null,
-        targetHexId,
-        null,
-        null,
-        0,
-        [4],
-        null,
-        null,
-        1,
-      ]);
-      postResult = await executeStreamPost(activeSession, fullModelHeader);
+      sentJspbHeader = fullModelHeader;
+      postResult = await executeStreamPost(activeSession, sentJspbHeader);
 
       if (!postResult.networkError && postResult.httpStatus === 400) {
-        const shortModelHeader = JSON.stringify([1, null, null, null, targetHexId]);
-        postResult = await executeStreamPost(activeSession, shortModelHeader);
+        sentJspbHeader = shortModelHeader;
+        postResult = await executeStreamPost(activeSession, sentJspbHeader);
 
         if (!postResult.networkError && postResult.httpStatus === 400) {
-          postResult = await executeStreamPost(activeSession, '');
+          sentJspbHeader = '';
+          postResult = await executeStreamPost(activeSession, sentJspbHeader);
           const displayModelName =
             (profile && typeof profile.modelLabel === 'string' && profile.modelLabel.trim()) ||
             requestedModel ||
@@ -3575,14 +3586,13 @@ export async function callGeminiWeb(profile = {}, payload = {}, signal = null) {
         }
       }
     } else {
-      postResult = await executeStreamPost(
-        activeSession,
-        temporaryMode ? GEMINI_WEB_TEMP_CHAT_JSPB : ''
-      );
+      sentJspbHeader = temporaryMode ? GEMINI_WEB_TEMP_CHAT_JSPB : '';
+      postResult = await executeStreamPost(activeSession, sentJspbHeader);
 
       // If Google rejects the custom jspb header with HTTP 400, retry once without it while keeping inner[45] = 1
       if (!postResult.networkError && postResult.httpStatus === 400 && temporaryMode) {
-        postResult = await executeStreamPost(activeSession, '');
+        sentJspbHeader = '';
+        postResult = await executeStreamPost(activeSession, sentJspbHeader);
       }
     }
 
@@ -3596,6 +3606,48 @@ export async function callGeminiWeb(profile = {}, payload = {}, signal = null) {
       parsedStream = parseGeminiWebStreamResponse(postResult.rawText);
     } else {
       parsedStream = null;
+    }
+
+    // If StreamGenerate returns BardErrorInfo [1100] with attached images, retry with the extended
+    // attachment tuple [[fileId, 1, null, mimeType], filename], and if x-goog-ext-525001261-jspb was
+    // sent, also check shortening/omitting the model header.
+    if (
+      uploadedItems.length > 0 &&
+      parsedStream &&
+      !parsedStream.text &&
+      parsedStream.wrbErrorCode === 1100
+    ) {
+      inner[0][3] = uploadedItems.map((f) => [[f.fileId, 1, null, f.mimeType], f.filename]);
+
+      const retryHeaders = [sentJspbHeader];
+      if (sentJspbHeader) {
+        if (shortModelHeader && sentJspbHeader !== shortModelHeader) {
+          retryHeaders.push(shortModelHeader);
+        }
+        retryHeaders.push('');
+      }
+
+      for (const candidateHeader of retryHeaders) {
+        const retryResult = await executeStreamPost(activeSession, candidateHeader);
+        if (retryResult.networkError) {
+          finalPostResult = retryResult;
+          parsedStream = null;
+          break;
+        }
+        finalPostResult = retryResult;
+        parsedStream = retryResult.ok ? parseGeminiWebStreamResponse(retryResult.rawText) : null;
+        if (
+          !parsedStream ||
+          (parsedStream.text && parsedStream.text.trim()) ||
+          parsedStream.wrbErrorCode !== 1100
+        ) {
+          break;
+        }
+      }
+
+      if (finalPostResult.networkError) {
+        break;
+      }
     }
 
     const isWrbAuthError = Boolean(
